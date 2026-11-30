@@ -467,8 +467,7 @@ namespace Gsplat
         {
             if (force || now >= s_nextSceneLightSearch)
             {
-                s_sceneLights = FindObjectsByType<Light>(FindObjectsInactive.Exclude,
-                    FindObjectsSortMode.None);
+                s_sceneLights = GsplatUtils.FindActiveObjects<Light>();
                 s_nextSceneLightSearch = now + k_automaticLightRefreshSeconds;
             }
             return s_sceneLights;

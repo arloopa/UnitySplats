@@ -12,7 +12,7 @@ namespace Gsplat
     public static class GsplatUtils
     {
         public const string k_PackagePath = "Packages/com.arloopa.unitysplats/";
-        public static readonly Version k_Version = new("2.1.1");
+        public static readonly Version k_Version = new("2.1.2");
         internal static readonly Version k_SettingsVersion = new("1.5.0");
         public const string k_VertexTextureKeyword = "GSPLAT_VERTEX_TEXTURES";
         public const string k_VertexBufferKeyword = "GSPLAT_VERTEX_BUFFERS";
@@ -68,6 +68,15 @@ namespace Gsplat
         /// </summary>
         internal static bool UsesOrderBuffer(GraphicsDeviceType type, int vertexBufferInputs) =>
             type == GraphicsDeviceType.WebGPU && vertexBufferInputs > 0;
+
+        // Active scene objects in no particular order. Unity 6000.6 deprecates the
+        // FindObjectsSortMode overloads; older versions lack the replacement overload.
+        internal static T[] FindActiveObjects<T>() where T : UnityEngine.Object =>
+#if UNITY_6000_6_OR_NEWER
+            UnityEngine.Object.FindObjectsByType<T>(FindObjectsInactive.Exclude);
+#else
+            UnityEngine.Object.FindObjectsByType<T>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+#endif
 
         public static Texture2D CreateVertexDataTexture(int pixelCount, GraphicsFormat format, string name)
         {

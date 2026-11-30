@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.1.1] - 2026-11-25
+## [2.1.2] - 2026-11-30
+
+### Fixed
+
+- Fixed compilation on Unity 6000.6, which rejects the obsolete `Object.GetInstanceID()` that the Web sort timing log used as a resource label (`CS0619`, introduced in 2.1.0). The log now labels each sort resource with its own counter, so WebGPU order-buffer resources no longer all report `resource=0`.
+- Removed Unity 6000.6 deprecation warnings by using the `FindObjectsByType` overload without `FindObjectsSortMode` on 6000.6 and newer. Earlier Unity versions keep the previous overload, and results are still unsorted.
 
 ### Fixed
 
@@ -117,7 +122,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed URP compilation on Unity 6000.4 and newer, where the legacy `ScriptableRenderPass.Execute` override was removed in favor of RenderGraph.
 - Fixed Project-to-Hierarchy drag-and-drop on Unity 6000.4 and newer by using the 64-bit `EntityId` handler instead of the obsolete 32-bit `InstanceID` delegate.
 
-[unreleased]: https://github.com/arloopa/UnitySplats/compare/v2.1.1...HEAD
+[unreleased]: https://github.com/arloopa/UnitySplats/compare/v2.1.2...HEAD
+[2.1.2]: https://github.com/arloopa/UnitySplats/compare/v2.1.1...v2.1.2
 [2.1.1]: https://github.com/arloopa/UnitySplats/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/arloopa/UnitySplats/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/arloopa/UnitySplats/compare/v1.2.0...v2.0.0

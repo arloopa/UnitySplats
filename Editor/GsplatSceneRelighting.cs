@@ -119,8 +119,7 @@ namespace Gsplat.Editor
             };
             bool found = false;
 
-            foreach (GsplatRenderer renderer in Object.FindObjectsByType<GsplatRenderer>(
-                         FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+            foreach (GsplatRenderer renderer in GsplatUtils.FindActiveObjects<GsplatRenderer>())
             {
                 if (!renderer.isActiveAndEnabled ||
                     !renderer.TryGetActiveRelighting(out GsplatRelighting source) ||

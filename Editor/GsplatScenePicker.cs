@@ -106,7 +106,7 @@ namespace Gsplat.Editor
                 return RenderPickingResult.NoOperation;
 
             var pickedObjects = new List<GameObject>();
-            var renderers = UnityEngine.Object.FindObjectsByType<GsplatRenderer>(FindObjectsSortMode.None);
+            var renderers = GsplatUtils.FindActiveObjects<GsplatRenderer>();
             foreach (var renderer in renderers)
             {
                 if (!renderer || !renderer.isActiveAndEnabled || !renderer.GsplatAsset ||
@@ -207,7 +207,7 @@ namespace Gsplat.Editor
         {
             GsplatRenderer closest = null;
             float closestDistance = float.PositiveInfinity;
-            var renderers = UnityEngine.Object.FindObjectsByType<GsplatRenderer>(FindObjectsSortMode.None);
+            var renderers = GsplatUtils.FindActiveObjects<GsplatRenderer>();
             foreach (var renderer in renderers)
             {
                 if (!renderer || !renderer.isActiveAndEnabled || !renderer.GsplatAsset)

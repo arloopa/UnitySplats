@@ -170,6 +170,11 @@ namespace Gsplat
             bool m_reportedSkinningFallback;
             readonly int m_capacity;
 
+            // Debug-log label that tells resources sharing an asset apart. A plain counter avoids
+            // Object.GetInstanceID(), which newer Unity 6 releases reject as obsolete (CS0619).
+            static int s_nextLogId;
+            readonly int m_logId = ++s_nextLogId;
+
             GsplatCpuSpatialSort m_spatialSort;
             bool m_spatialRejected, m_cpuOrderDeferred;
             int m_cpuCameraFrame = int.MinValue, m_cpuMultiCameraFrame = int.MinValue;
@@ -732,11 +737,10 @@ namespace Gsplat
                         }
                         if (collectTimings)
                         {
-                            int resourceId = m_orderTexture ? m_orderTexture.GetInstanceID() : 0;
                             m_nativeDiagnostics.Record(m_nativePendingMs, nativeTimings, upload,
                                 GsplatWebSortDiagnostics.NowMs - m_nativeSampledAt,
                                 Vector3.Angle(m_nativeDepthDirection, m_currentCpuDepthDirection),
-                                m_nativeResult.Count, uploadBytes, CpuAsset, resourceId);
+                                m_nativeResult.Count, uploadBytes, CpuAsset, m_logId);
                         }
                         Initialized = true;
                     }

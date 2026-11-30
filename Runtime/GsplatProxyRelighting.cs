@@ -139,8 +139,7 @@ namespace Gsplat
             if (Camera.main && Camera.main.cameraType == CameraType.Game)
                 return Camera.main;
 
-            return FindObjectsByType<Camera>(FindObjectsInactive.Exclude,
-                    FindObjectsSortMode.None)
+            return GsplatUtils.FindActiveObjects<Camera>()
                 .FirstOrDefault(camera => camera.cameraType == CameraType.Game &&
                                           camera.isActiveAndEnabled);
         }
@@ -148,8 +147,7 @@ namespace Gsplat
         static float GetSharedTextureScale(Camera sourceCamera)
         {
             float result = 0.1f;
-            foreach (GsplatProxyRelighting binding in FindObjectsByType<GsplatProxyRelighting>(
-                         FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+            foreach (GsplatProxyRelighting binding in GsplatUtils.FindActiveObjects<GsplatProxyRelighting>())
             {
                 if (binding.SourceCamera == sourceCamera)
                     result = Mathf.Max(result, binding.TextureScale);

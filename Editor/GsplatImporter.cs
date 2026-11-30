@@ -95,7 +95,7 @@ namespace Gsplat.Editor
 
             if (reimported.Count == 0) return;
 
-            var renderers = UnityEngine.Object.FindObjectsByType<GsplatRenderer>(FindObjectsSortMode.None);
+            var renderers = GsplatUtils.FindActiveObjects<GsplatRenderer>();
             foreach (var renderer in renderers)
             {
                 if (string.IsNullOrEmpty(renderer.AssetGuid)) continue;

@@ -191,9 +191,7 @@ namespace Gsplat.Editor
             if (Camera.main && Camera.main.cameraType == CameraType.Game)
                 return Camera.main;
 
-            return UnityEngine.Object.FindObjectsByType<Camera>(
-                    FindObjectsInactive.Exclude,
-                    FindObjectsSortMode.None)
+            return GsplatUtils.FindActiveObjects<Camera>()
                 .FirstOrDefault(camera => camera.cameraType == CameraType.Game &&
                                           camera.isActiveAndEnabled);
         }
