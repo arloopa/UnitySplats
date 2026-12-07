@@ -22,6 +22,16 @@ namespace Gsplat.Formats
             SourceCoordinates sourceCoordinates = SourceCoordinates.RUB,
             ProgressCallback progress = null)
         {
+            var sink = new GsplatDecodedDataSink();
+            Read(stream, sourceCoordinates, progress, sink);
+            return sink.Result;
+        }
+
+        /// <summary>Decodes an SPZ into <paramref name="sink"/>, one splat at a time.</summary>
+        internal static void Read(Stream stream, SourceCoordinates sourceCoordinates,
+            ProgressCallback progress, IGsplatDecodeSink sink)
+        {
+            if (sink == null) throw new ArgumentNullException(nameof(sink));
             SpzData source = SpzLoader.Load(stream);
             SpzHeader header = source.Header;
             if (header.ShDegree > 4)
@@ -29,10 +39,8 @@ namespace Gsplat.Formats
 
             int count = checked((int)header.NumPoints);
             int shCoefficients = SpzLoader.ShDim(header.ShDegree);
-            var result = new GsplatDecodedData(count, header.ShDegree)
-            {
-                Antialiased = (header.Flags & 1) != 0
-            };
+            sink.Begin(count, header.ShDegree, (header.Flags & 1) != 0);
+            var shValues = new Vector3[shCoefficients];
 
             bool float16Positions = header.Version == 1;
             bool smallestThreeRotation = header.Version >= 3;
@@ -46,40 +54,42 @@ namespace Gsplat.Formats
                     ? SpzLoader.DecodePositionFloat16(source.Positions, i)
                     : SpzLoader.DecodePosition(source.Positions, i, header.FractionalBits);
                 Vector3 position = transform.Position(rawPosition);
-                result.Positions[i] = position;
                 boundsMin = Vector3.Min(boundsMin, position);
                 boundsMax = Vector3.Max(boundsMax, position);
 
                 Vector3 logScale = SpzLoader.DecodeScaleLog(source.Scales, i);
-                result.Scales[i] = new Vector3(Mathf.Exp(logScale.x), Mathf.Exp(logScale.y), Mathf.Exp(logScale.z));
+                var scale = new Vector3(Mathf.Exp(logScale.x), Mathf.Exp(logScale.y), Mathf.Exp(logScale.z));
 
                 Quaternion rotation = SpzLoader.DecodeRotation(source.Rotations, i, smallestThreeRotation);
                 rotation = transform.Rotation(rotation);
-                result.Rotations[i] = new Vector4(
+                Vector4 rotationWxyz = new Vector4(
                     rotation.w, rotation.x, rotation.y, rotation.z).normalized;
 
                 Vector3 dc = SpzLoader.DecodeColor(source.Colors, i);
-                result.Colors[i] = new Vector4(dc.x, dc.y, dc.z,
-                    SpzLoader.DecodeAlphaLinear(source.Alphas, i));
+                var color = new Vector4(dc.x, dc.y, dc.z, SpzLoader.DecodeAlphaLinear(source.Alphas, i));
+                sink.SetSplat(i, position, scale, rotationWxyz, color);
 
-                for (int coefficient = 0; coefficient < shCoefficients; coefficient++)
+                if (shCoefficients > 0)
                 {
-                    int offset = (i * shCoefficients + coefficient) * 3;
-                    result.SHs[i * shCoefficients + coefficient] = new Vector3(
-                        SpzLoader.UnquantizeSH(source.SH, offset),
-                        SpzLoader.UnquantizeSH(source.SH, offset + 1),
-                        SpzLoader.UnquantizeSH(source.SH, offset + 2));
+                    for (int coefficient = 0; coefficient < shCoefficients; coefficient++)
+                    {
+                        int offset = (i * shCoefficients + coefficient) * 3;
+                        shValues[coefficient] = new Vector3(
+                            SpzLoader.UnquantizeSH(source.SH, offset),
+                            SpzLoader.UnquantizeSH(source.SH, offset + 1),
+                            SpzLoader.UnquantizeSH(source.SH, offset + 2));
+                    }
+                    transform.SH(shValues, 0, header.ShDegree);
+                    sink.SetSH(i, shValues);
                 }
-                transform.SH(result.SHs, i * shCoefficients, header.ShDegree);
 
                 if ((i & 0x3fff) == 0) progress?.Invoke("Decoding SPZ splats", i / (float)Math.Max(1, count));
             }
 
-            result.Bounds = count > 0
+            sink.End(count > 0
                 ? new Bounds((boundsMin + boundsMax) * 0.5f, boundsMax - boundsMin)
-                : new Bounds(Vector3.zero, Vector3.zero);
+                : new Bounds(Vector3.zero, Vector3.zero));
             progress?.Invoke("Decoding SPZ splats", 1f);
-            return result;
         }
 
         // Converts the storage coordinate system described by SPZ_ADOBE_coordinate_system

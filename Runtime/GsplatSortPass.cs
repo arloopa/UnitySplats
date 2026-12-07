@@ -5,6 +5,7 @@
 // Copyright (c) 2025 Yize Wu
 // SPDX-License-Identifier: MIT
 
+using System;
 using UnityEngine;
 using UnityEngine.Assertions;
 using UnityEngine.Rendering;
@@ -35,6 +36,12 @@ namespace Gsplat
         //Number of sorting passes required to sort a 32bit key, KEY_BITS / DEVICE_RADIX_SORT_BITS
         const uint k_deviceRadixSortPasses = 4;
 
+        /// <summary>
+        /// Upsweep and Downsweep launch one thread group per partition, so one GPU sort can hold
+        /// at most 65,535 partitions of 3,840 keys.
+        /// </summary>
+        internal const uint k_MaxKeys = GsplatUtils.k_MaxDispatchGroupsPerDimension * k_deviceRadixSortPartitionSize;
+
         public struct Args
         {
             public uint Count;
@@ -54,6 +61,11 @@ namespace Gsplat
 
             public static SupportResources Load(uint count)
             {
+                if (count > k_MaxKeys)
+                    throw new NotSupportedException(
+                        $"GPU sorting supports at most {k_MaxKeys:N0} splats per renderer; this renderer has " +
+                        $"{count:N0}. Split the asset into smaller parts.");
+
                 //This is threadBlocks * DEVICE_RADIX_SORT_RADIX
                 var scratchBufferSize = GsplatUtils.DivRoundUp(count, k_deviceRadixSortPartitionSize) *
                                         k_deviceRadixSortRadix;
@@ -140,7 +152,7 @@ namespace Gsplat
             Assert.IsTrue(Valid);
             cmd.SetComputeIntParam(m_CS, k_eNumKeys, (int)count);
             cmd.SetComputeBufferParam(m_CS, m_kernelInitPayload, k_bSortPayload, payloadBuffer);
-            cmd.DispatchCompute(m_CS, m_kernelInitPayload, (int)GsplatUtils.DivRoundUp(count, 256), 1, 1);
+            GsplatUtils.Dispatch1D(cmd, m_CS, m_kernelInitPayload, count);
         }
 
         public void Dispatch(CommandBuffer cmd, Args args)

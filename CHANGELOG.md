@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-07
+
+### Added
+
+- Clear import and load errors that name the size, the limit and what to change when a scene cannot fit, instead of a bare `OutOfMemoryException` or a rejected GPU dispatch. They cover Unity's 4 GiB per-array limit, the device's maximum GPU buffer size and the GPU sort's 251,654,400-splat capacity.
+
+### Changed
+
+- PLY (standard and compressed), SPZ and SOG files now import and load one splat at a time, straight into the final Spark or Uncompressed asset, without a full-precision intermediate copy of the whole file. Spark imports at SH degree 3 now peak at about 56 bytes per splat instead of about 236. GLB keeps the previous path; the GLB container's 4 GB limit keeps it below the per-array limit. The public `GsplatDecodedData` reader APIs are unchanged.
+- Standard and compressed PLY files are read through a 1 MB buffer instead of one stream read per value, and standard PLY import no longer builds a property-name string for every spherical-harmonic value. A 33M-splat SH degree 3 import took about 20% less time.
+
+### Fixed
+
+- Fixed `OutOfMemoryException` in `GsplatDecodedData` when importing large files with SH (above about 23.9M splats at SH degree 3, or 14.9M at SH degree 4), whatever the free memory. The decoder kept all SH coefficients in one array, and Unity cannot allocate a single array of 4 GiB or more. Converting the file to SPZ did not help.
+- Fixed `Thread group count is above the maximum allowed limit` and missing splats above 16,776,960 splats, either in one renderer or across renderers merged by cross-renderer sorting. Depth, order-initialization, sort-setup, copy and merge passes launched one thread group per 256 splats on a single axis, and graphics APIs allow at most 65,535 groups per axis. They now use a 2D grid of groups.
+- Fixed the final instance of splats not being drawn for some splat counts above 16,777,216, where the draw call's instance count lost precision in float arithmetic.
+
 ## [2.1.2] - 2026-11-30
 
 ### Fixed
@@ -122,7 +139,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed URP compilation on Unity 6000.4 and newer, where the legacy `ScriptableRenderPass.Execute` override was removed in favor of RenderGraph.
 - Fixed Project-to-Hierarchy drag-and-drop on Unity 6000.4 and newer by using the 64-bit `EntityId` handler instead of the obsolete 32-bit `InstanceID` delegate.
 
-[unreleased]: https://github.com/arloopa/UnitySplats/compare/v2.1.2...HEAD
+[unreleased]: https://github.com/arloopa/UnitySplats/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/arloopa/UnitySplats/compare/v2.1.2...v2.2.0
 [2.1.2]: https://github.com/arloopa/UnitySplats/compare/v2.1.1...v2.1.2
 [2.1.1]: https://github.com/arloopa/UnitySplats/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/arloopa/UnitySplats/compare/v2.0.0...v2.1.0

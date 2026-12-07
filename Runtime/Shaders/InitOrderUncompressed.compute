@@ -5,6 +5,8 @@
 
 #pragma kernel InitOrder
 
+#include "GsplatDispatch.hlsl"
+
 #pragma multi_compile __ UPDATE_BOUNDS
 
 uint _SplatCount;
@@ -33,7 +35,7 @@ RWStructuredBuffer<uint> _BoundsBuffer;
 [numthreads(GROUP_SIZE,1,1)]
 void InitOrder(uint3 id : SV_DispatchThreadID)
 {
-    uint idx = id.x;
+    uint idx = GsplatDispatchIndex(id);
     if (idx >= _SplatCount)
         return;
 

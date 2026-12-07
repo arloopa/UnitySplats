@@ -93,14 +93,11 @@ namespace Gsplat
                     format = DetectFormat(input);
 
                 SourceCoordinates coordinates = ResolveCoordinates(format, sourceCoordinates);
-                GsplatDecodedData decoded = Decode(input, format, coordinates, progress);
-                progress?.Invoke("Packing Unity splat asset", 0f);
-
                 GsplatAsset asset = CreateAsset(compression);
                 try
                 {
                     asset.name = $"Runtime {format} Gsplat";
-                    asset.LoadFromDecoded(decoded, progress);
+                    Decode(input, format, coordinates, progress, asset);
                     progress?.Invoke("Gaussian splat ready", 1f);
                     return asset;
                 }
@@ -128,13 +125,12 @@ namespace Gsplat
             ProgressCallback progress = null)
         {
             SourceCoordinates coordinates = ResolveCoordinates(GsplatFileFormat.Sog, sourceCoordinates);
-            GsplatDecodedData decoded = PlayCanvasSogReader.ReadUnpacked(
-                metadata, resolveFile, coordinates, progress);
             GsplatAsset asset = CreateAsset(compression);
             try
             {
                 asset.name = "Runtime SOG Gsplat";
-                asset.LoadFromDecoded(decoded, progress);
+                PlayCanvasSogReader.ReadUnpacked(metadata, resolveFile, coordinates, progress,
+                    asset.CreateDecodeSink(progress));
                 return asset;
             }
             catch
@@ -181,20 +177,37 @@ namespace Gsplat
             return format == GsplatFileFormat.Glb ? SourceCoordinates.LUF : SourceCoordinates.RUB;
         }
 
-        static GsplatDecodedData Decode(
+        // PLY, SPZ and SOG stream each splat straight into the asset's final storage, so import
+        // memory stays near the packed asset size and no single array grows with the full-precision
+        // SH data. GLB readers fill attributes across all splats, so GLB goes through the decoded
+        // intermediate; the GLB container's 4 GB limit keeps it below the per-array limit.
+        static void Decode(
             Stream stream,
             GsplatFileFormat format,
             SourceCoordinates sourceCoordinates,
-            ProgressCallback progress)
+            ProgressCallback progress,
+            GsplatAsset asset)
         {
-            return format switch
+            switch (format)
             {
-                GsplatFileFormat.Ply => PlayCanvasPlyReader.Read(stream, sourceCoordinates, progress),
-                GsplatFileFormat.Sog => PlayCanvasSogReader.ReadBundle(stream, sourceCoordinates, progress),
-                GsplatFileFormat.Spz => PlayCanvasSpzReader.Read(stream, sourceCoordinates, progress),
-                GsplatFileFormat.Glb => PlayCanvasGlbReader.Read(stream, sourceCoordinates, progress),
-                _ => throw new NotSupportedException($"Cannot decode Gaussian-splat format {format}.")
-            };
+                case GsplatFileFormat.Ply:
+                    PlayCanvasPlyReader.Read(stream, sourceCoordinates, progress, asset.CreateDecodeSink(progress));
+                    break;
+                case GsplatFileFormat.Sog:
+                    PlayCanvasSogReader.ReadBundle(stream, sourceCoordinates, progress,
+                        asset.CreateDecodeSink(progress));
+                    break;
+                case GsplatFileFormat.Spz:
+                    PlayCanvasSpzReader.Read(stream, sourceCoordinates, progress, asset.CreateDecodeSink(progress));
+                    break;
+                case GsplatFileFormat.Glb:
+                    GsplatDecodedData decoded = PlayCanvasGlbReader.Read(stream, sourceCoordinates, progress);
+                    progress?.Invoke("Packing Unity splat asset", 0f);
+                    asset.LoadFromDecoded(decoded, progress);
+                    break;
+                default:
+                    throw new NotSupportedException($"Cannot decode Gaussian-splat format {format}.");
+            }
         }
 
         static GsplatAsset CreateAsset(CompressionMode compression)

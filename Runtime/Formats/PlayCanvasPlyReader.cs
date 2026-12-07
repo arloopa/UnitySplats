@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -68,6 +69,24 @@ namespace Gsplat
             SourceCoordinates sourceCoordinates = SourceCoordinates.RUB,
             ProgressCallback progress = null)
         {
+            var sink = new GsplatDecodedDataSink();
+            Read(stream, sourceCoordinates, progress, sink);
+            sink.Result.Validate();
+            return sink.Result;
+        }
+
+        /// <summary>
+        /// Decodes a PLY from the stream's current position into <paramref name="sink"/>, one splat
+        /// at a time. The stream remains open.
+        /// </summary>
+        internal static void Read(
+            Stream stream,
+            SourceCoordinates sourceCoordinates,
+            ProgressCallback progress,
+            IGsplatDecodeSink sink)
+        {
+            if (sink == null)
+                throw new ArgumentNullException(nameof(sink));
             if (stream == null)
                 throw new ArgumentNullException(nameof(stream));
             if (!stream.CanRead)
@@ -84,30 +103,28 @@ namespace Gsplat
                     $"{stream.Length - stream.Position} remain.");
 
             var reporter = new ProgressReporter(progress, header.DataByteCount);
-            using (var input = new PlyBinaryReader(stream))
+            using (var input = new PlyBinaryReader(stream, header.DataByteCount))
             {
-                GsplatDecodedData result;
                 if (IsCompressedCandidate(header))
-                    result = ReadCompressed(input, header, sourceCoordinates, reporter);
+                    ReadCompressed(input, header, sourceCoordinates, reporter, sink);
                 else
-                    result = ReadStandard(input, header, sourceCoordinates, reporter);
+                    ReadStandard(input, header, sourceCoordinates, reporter, sink);
 
                 if (input.BytesRead != header.DataByteCount)
                     throw new InvalidDataException(
                         $"PLY payload layout mismatch: consumed {input.BytesRead} of " +
                         $"{header.DataByteCount} declared bytes.");
 
-                result.Validate();
                 reporter.Report("PLY decoded", input.BytesRead, true);
-                return result;
             }
         }
 
-        static GsplatDecodedData ReadStandard(
+        static void ReadStandard(
             PlyBinaryReader input,
             PlyHeader header,
             SourceCoordinates sourceCoordinates,
-            ProgressReporter reporter)
+            ProgressReporter reporter,
+            IGsplatDecodeSink sink)
         {
             PlyElement vertex = header.FindElement("vertex");
             if (vertex == null)
@@ -124,7 +141,7 @@ namespace Gsplat
 
             int[] shPropertyIndexes;
             byte shBands = GetStandardShLayout(vertex, out shPropertyIndexes);
-            var result = new GsplatDecodedData(vertex.Count, shBands, ParseAntialiased(header.Comments));
+            sink.Begin(vertex.Count, shBands, ParseAntialiased(header.Comments));
             var transform = new CoordinateTransform(sourceCoordinates, shBands);
 
             int xIndex = propertyIndexes["x"];
@@ -142,6 +159,11 @@ namespace Gsplat
             int rot2Index = propertyIndexes["rot_2"];
             int rot3Index = propertyIndexes["rot_3"];
             int shCoefficientCount = GsplatUtils.SHBandsToCoefficientCount(shBands);
+            var shCoefficients = new Vector3[shCoefficientCount];
+            // Built once: error-message names would otherwise allocate a string per SH value.
+            var shNames = new string[shCoefficientCount * 3];
+            for (int i = 0; i < shNames.Length; ++i)
+                shNames[i] = $"f_rest_{i}";
             double[] values = new double[vertex.Properties.Count];
             Bounds bounds = new Bounds(Vector3.zero, Vector3.zero);
             bool hasBounds = false;
@@ -167,39 +189,40 @@ namespace Gsplat
                         ToFiniteFloat(values[xIndex], "x", splat) * transform.PositionX,
                         ToFiniteFloat(values[yIndex], "y", splat) * transform.PositionY,
                         ToFiniteFloat(values[zIndex], "z", splat) * transform.PositionZ);
-                    result.Positions[splat] = position;
                     Encapsulate(ref bounds, ref hasBounds, position);
 
                     float dc0 = ToFiniteFloat(values[dc0Index], "f_dc_0", splat);
                     float dc1 = ToFiniteFloat(values[dc1Index], "f_dc_1", splat);
                     float dc2 = ToFiniteFloat(values[dc2Index], "f_dc_2", splat);
                     double opacity = RequireFinite(values[opacityIndex], "opacity", splat);
-                    result.Colors[splat] = new Vector4(dc0, dc1, dc2, ActivateOpacity(opacity));
+                    var color = new Vector4(dc0, dc1, dc2, ActivateOpacity(opacity));
 
-                    result.Scales[splat] = new Vector3(
+                    var scale = new Vector3(
                         ExpScale(values[scale0Index], "scale_0", splat),
                         ExpScale(values[scale1Index], "scale_1", splat),
                         ExpScale(values[scale2Index], "scale_2", splat));
 
-                    result.Rotations[splat] = NormalizeRotation(
+                    Vector4 rotation = NormalizeRotation(
                         values[rot0Index],
                         values[rot1Index] * transform.RotationX,
                         values[rot2Index] * transform.RotationY,
                         values[rot3Index] * transform.RotationZ,
                         splat);
+                    sink.SetSplat(splat, position, scale, rotation, color);
 
                     for (int coefficient = 0; coefficient < shCoefficientCount; ++coefficient)
                     {
                         float sign = transform.ShSigns[coefficient];
                         float r = ToFiniteFloat(values[shPropertyIndexes[coefficient]],
-                            $"f_rest_{coefficient}", splat);
+                            shNames[coefficient], splat);
                         float g = ToFiniteFloat(values[shPropertyIndexes[shCoefficientCount + coefficient]],
-                            $"f_rest_{shCoefficientCount + coefficient}", splat);
+                            shNames[shCoefficientCount + coefficient], splat);
                         float b = ToFiniteFloat(values[shPropertyIndexes[2 * shCoefficientCount + coefficient]],
-                            $"f_rest_{2 * shCoefficientCount + coefficient}", splat);
-                        result.SHs[splat * shCoefficientCount + coefficient] =
-                            new Vector3(r * sign, g * sign, b * sign);
+                            shNames[2 * shCoefficientCount + coefficient], splat);
+                        shCoefficients[coefficient] = new Vector3(r * sign, g * sign, b * sign);
                     }
+                    if (shCoefficientCount > 0)
+                        sink.SetSH(splat, shCoefficients);
 
                     if ((splat & 1023) == 1023)
                         reporter.Report(phase, input.BytesRead);
@@ -208,15 +231,15 @@ namespace Gsplat
                 reporter.Report(phase, input.BytesRead);
             }
 
-            result.Bounds = hasBounds ? bounds : new Bounds(Vector3.zero, Vector3.zero);
-            return result;
+            sink.End(hasBounds ? bounds : new Bounds(Vector3.zero, Vector3.zero));
         }
 
-        static GsplatDecodedData ReadCompressed(
+        static void ReadCompressed(
             PlyBinaryReader input,
             PlyHeader header,
             SourceCoordinates sourceCoordinates,
-            ProgressReporter reporter)
+            ProgressReporter reporter,
+            IGsplatDecodeSink sink)
         {
             ValidateCompressedHeader(header);
 
@@ -226,7 +249,7 @@ namespace Gsplat
             int chunkPropertyCount = chunk.Properties.Count;
             byte shBands = sh == null ? (byte)0 : ShBandsFromRawPropertyCount(sh.Properties.Count);
             int shCoefficientCount = GsplatUtils.SHBandsToCoefficientCount(shBands);
-            var result = new GsplatDecodedData(vertex.Count, shBands, ParseAntialiased(header.Comments));
+            sink.Begin(vertex.Count, shBands, ParseAntialiased(header.Comments));
             var transform = new CoordinateTransform(sourceCoordinates, shBands);
 
             float[] chunks = new float[checked(chunk.Count * chunkPropertyCount)];
@@ -260,13 +283,12 @@ namespace Gsplat
                 int chunkOffset = (splat / k_CompressedChunkSize) * chunkPropertyCount;
 
                 Vector3 position = UnpackPosition(packedPosition, chunks, chunkOffset, transform, splat);
-                result.Positions[splat] = position;
                 Encapsulate(ref bounds, ref hasBounds, position);
 
-                result.Rotations[splat] = UnpackRotation(packedRotation, transform, splat);
-                result.Scales[splat] = UnpackScale(packedScale, chunks, chunkOffset, splat);
-                result.Colors[splat] = UnpackColor(
-                    packedColor, chunks, chunkOffset, chunkPropertyCount, splat);
+                Vector4 rotation = UnpackRotation(packedRotation, transform, splat);
+                Vector3 scale = UnpackScale(packedScale, chunks, chunkOffset, splat);
+                Vector4 color = UnpackColor(packedColor, chunks, chunkOffset, chunkPropertyCount, splat);
+                sink.SetSplat(splat, position, scale, rotation, color);
 
                 if ((splat & 1023) == 1023)
                     reporter.Report("Reading compressed PLY vertices", input.BytesRead);
@@ -276,6 +298,7 @@ namespace Gsplat
             if (sh != null)
             {
                 byte[] rawSh = new byte[sh.Properties.Count];
+                var shCoefficients = new Vector3[shCoefficientCount];
                 for (int splat = 0; splat < sh.Count; ++splat)
                 {
                     for (int property = 0; property < rawSh.Length; ++property)
@@ -287,8 +310,9 @@ namespace Gsplat
                         float r = DecodeQuantizedSh(rawSh[coefficient]) * sign;
                         float g = DecodeQuantizedSh(rawSh[shCoefficientCount + coefficient]) * sign;
                         float b = DecodeQuantizedSh(rawSh[2 * shCoefficientCount + coefficient]) * sign;
-                        result.SHs[splat * shCoefficientCount + coefficient] = new Vector3(r, g, b);
+                        shCoefficients[coefficient] = new Vector3(r, g, b);
                     }
+                    sink.SetSH(splat, shCoefficients);
 
                     if ((splat & 2047) == 2047)
                         reporter.Report("Reading compressed PLY spherical harmonics", input.BytesRead);
@@ -296,8 +320,7 @@ namespace Gsplat
                 reporter.Report("Reading compressed PLY spherical harmonics", input.BytesRead);
             }
 
-            result.Bounds = hasBounds ? bounds : new Bounds(Vector3.zero, Vector3.zero);
-            return result;
+            sink.End(hasBounds ? bounds : new Bounds(Vector3.zero, Vector3.zero));
         }
 
         static Vector3 UnpackPosition(
@@ -951,55 +974,51 @@ namespace Gsplat
             }
         }
 
+        // Reads the binary payload through one large buffer. BinaryReader would issue a separate
+        // stream read per scalar, about two billion for a 33M-splat SH 3 file.
         sealed class PlyBinaryReader : IDisposable
         {
-            readonly BinaryReader m_Reader;
-            readonly byte[] m_SkipBuffer = new byte[64 * 1024];
+            const int k_BufferBytes = 1 << 20;
+            const string k_TruncatedScalar = "PLY payload ended in the middle of a scalar value.";
+
+            readonly Stream m_Stream;
+            readonly byte[] m_Buffer = new byte[k_BufferBytes];
+            long m_UnreadPayload;
+            int m_Position;
+            int m_Length;
 
             public long BytesRead { get; private set; }
 
-            public PlyBinaryReader(Stream stream)
+            /// <param name="payloadBytes">The header's declared payload size; nothing past it is read.</param>
+            public PlyBinaryReader(Stream stream, long payloadBytes)
             {
-                m_Reader = new BinaryReader(stream, Encoding.UTF8, true);
+                m_Stream = stream;
+                m_UnreadPayload = payloadBytes;
             }
 
             public double ReadScalar(PlyScalarType type)
             {
-                try
+                switch (type)
                 {
-                    switch (type)
-                    {
-                        case PlyScalarType.Int8: BytesRead += 1; return m_Reader.ReadSByte();
-                        case PlyScalarType.UInt8: BytesRead += 1; return m_Reader.ReadByte();
-                        case PlyScalarType.Int16: BytesRead += 2; return m_Reader.ReadInt16();
-                        case PlyScalarType.UInt16: BytesRead += 2; return m_Reader.ReadUInt16();
-                        case PlyScalarType.Int32: BytesRead += 4; return m_Reader.ReadInt32();
-                        case PlyScalarType.UInt32: BytesRead += 4; return m_Reader.ReadUInt32();
-                        case PlyScalarType.Float32: BytesRead += 4; return m_Reader.ReadSingle();
-                        case PlyScalarType.Float64: BytesRead += 8; return m_Reader.ReadDouble();
-                        default: throw new InvalidOperationException();
-                    }
-                }
-                catch (EndOfStreamException exception)
-                {
-                    throw new InvalidDataException("PLY payload ended in the middle of a scalar value.", exception);
+                    case PlyScalarType.Int8: return (sbyte)Take(1)[0];
+                    case PlyScalarType.UInt8: return Take(1)[0];
+                    case PlyScalarType.Int16: return BinaryPrimitives.ReadInt16LittleEndian(Take(2));
+                    case PlyScalarType.UInt16: return BinaryPrimitives.ReadUInt16LittleEndian(Take(2));
+                    case PlyScalarType.Int32: return BinaryPrimitives.ReadInt32LittleEndian(Take(4));
+                    case PlyScalarType.UInt32: return BinaryPrimitives.ReadUInt32LittleEndian(Take(4));
+                    case PlyScalarType.Float32: return ReadSingle();
+                    case PlyScalarType.Float64:
+                        return BitConverter.Int64BitsToDouble(BinaryPrimitives.ReadInt64LittleEndian(Take(8)));
+                    default: throw new InvalidOperationException();
                 }
             }
 
-            public byte ReadByte()
-            {
-                return (byte)ReadScalar(PlyScalarType.UInt8);
-            }
+            public byte ReadByte() => Take(1)[0];
 
-            public uint ReadUInt32()
-            {
-                return (uint)ReadScalar(PlyScalarType.UInt32);
-            }
+            public uint ReadUInt32() => BinaryPrimitives.ReadUInt32LittleEndian(Take(4));
 
-            public float ReadSingle()
-            {
-                return (float)ReadScalar(PlyScalarType.Float32);
-            }
+            public float ReadSingle() =>
+                BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(Take(4)));
 
             public void SkipExactly(
                 long byteCount,
@@ -1008,19 +1027,46 @@ namespace Gsplat
             {
                 while (byteCount > 0)
                 {
-                    int requested = (int)Math.Min(m_SkipBuffer.Length, byteCount);
-                    int read = m_Reader.Read(m_SkipBuffer, 0, requested);
-                    if (read <= 0)
-                        throw new InvalidDataException("PLY payload ended while skipping an unneeded element.");
-                    byteCount -= read;
-                    BytesRead += read;
+                    if (m_Position == m_Length)
+                        Refill(1, "PLY payload ended while skipping an unneeded element.");
+                    int skipped = (int)Math.Min(byteCount, m_Length - m_Position);
+                    m_Position += skipped;
+                    BytesRead += skipped;
+                    byteCount -= skipped;
                     reporter.Report(phase, BytesRead);
+                }
+            }
+
+            ReadOnlySpan<byte> Take(int count)
+            {
+                if (m_Length - m_Position < count)
+                    Refill(count, k_TruncatedScalar);
+                var bytes = new ReadOnlySpan<byte>(m_Buffer, m_Position, count);
+                m_Position += count;
+                BytesRead += count;
+                return bytes;
+            }
+
+            void Refill(int required, string truncatedMessage)
+            {
+                int kept = m_Length - m_Position;
+                Buffer.BlockCopy(m_Buffer, m_Position, m_Buffer, 0, kept);
+                m_Position = 0;
+                m_Length = kept;
+                while (m_Length < required)
+                {
+                    int requested = (int)Math.Min(m_Buffer.Length - m_Length, m_UnreadPayload);
+                    int read = requested > 0 ? m_Stream.Read(m_Buffer, m_Length, requested) : 0;
+                    if (read <= 0)
+                        throw new InvalidDataException(truncatedMessage);
+                    m_Length += read;
+                    m_UnreadPayload -= read;
                 }
             }
 
             public void Dispose()
             {
-                m_Reader.Dispose();
+                // The caller owns the stream and keeps it open.
             }
         }
     }

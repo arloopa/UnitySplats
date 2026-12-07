@@ -69,6 +69,68 @@ namespace Gsplat
             progressCallback?.Invoke("Preparing uncompressed splats", 1f);
         }
 
+        internal override IGsplatDecodeSink CreateDecodeSink(ProgressCallback progressCallback) =>
+            new DecodeSink(this);
+
+        /// <summary>Writes splats into this asset's arrays as a reader decodes them.</summary>
+        sealed class DecodeSink : IGsplatDecodeSink
+        {
+            readonly GsplatAssetUncompressed m_asset;
+            int m_coefficientCount;
+
+            public DecodeSink(GsplatAssetUncompressed asset) => m_asset = asset;
+
+            public void Begin(int count, byte shBands, bool antialiased)
+            {
+                if (count < 0)
+                    throw new ArgumentOutOfRangeException(nameof(count), "Splat count cannot be negative.");
+                if (shBands > 4)
+                    throw new ArgumentOutOfRangeException(nameof(shBands), "SH band count must be between 0 and 4.");
+                m_coefficientCount = GsplatUtils.SHBandsToCoefficientCount(shBands);
+                const string remedy = "Import it with Spark compression, which stores SH in 8-56 bytes per splat, " +
+                                      "or use a lower SH degree.";
+                GsplatUtils.EnsureManagedArrayFits((long)count * m_coefficientCount, 12,
+                    $"Uncompressed SH data for {count:N0} splats at SH degree {shBands}", remedy);
+                GsplatUtils.EnsureManagedArrayFits(count, 16, $"Uncompressed splat data for {count:N0} splats",
+                    remedy);
+
+                m_asset.SplatCount = (uint)count;
+                m_asset.SHBands = shBands;
+                m_asset.Antialiased = antialiased;
+                m_asset.Bounds = new Bounds(Vector3.zero, Vector3.zero);
+                m_asset.Allocate();
+                if (shBands == 0)
+                    m_asset.SHs = Array.Empty<Vector3>();
+            }
+
+            public void SetSplat(int index, Vector3 position, Vector3 scale, Vector4 rotation, Vector4 color)
+            {
+                GsplatDecodedData.ValidateSplat(index, position, scale, rotation, color);
+                m_asset.Positions[index] = position;
+                m_asset.Scales[index] = scale;
+                m_asset.Rotations[index] = rotation;
+                m_asset.Colors[index] = color;
+            }
+
+            public void SetSH(int index, ReadOnlySpan<Vector3> coefficients)
+            {
+                if (coefficients.Length != m_coefficientCount)
+                    throw new ArgumentException(
+                        $"Expected {m_coefficientCount} SH coefficients for splat {index}, got {coefficients.Length}.",
+                        nameof(coefficients));
+                int start = index * m_coefficientCount;
+                for (int k = 0; k < coefficients.Length; k++)
+                    GsplatDecodedData.ValidateSHCoefficient(start + k, coefficients[k]);
+                coefficients.CopyTo(m_asset.SHs.AsSpan(start, m_coefficientCount));
+            }
+
+            public void End(Bounds bounds)
+            {
+                GsplatDecodedData.ValidateBounds(bounds);
+                m_asset.Bounds = bounds;
+            }
+        }
+
         public override GsplatResource CreateResource()
         {
             return new GsplatResourceUncompressed(SplatCount, SHBands);
@@ -244,7 +306,7 @@ namespace Gsplat
             cmd.SetComputeBufferParam(cs, kernelCalcDepth, k_positionBuffer, res.PositionBuffer);
             cmd.SetComputeBufferParam(cs, kernelCalcDepth, k_depthBuffer, sorterResource.InputKeys);
             cmd.SetComputeBufferParam(cs, kernelCalcDepth, k_orderBuffer, sorterResource.OrderBuffer);
-            cmd.DispatchCompute(cs, kernelCalcDepth, (int)GsplatUtils.DivRoundUp(activeCount, 256), 1, 1);
+            GsplatUtils.Dispatch1D(cmd, cs, kernelCalcDepth, activeCount);
         }
 
         public override void InitOrder(ISorterResource sorterResource, GsplatResource resource, bool updateBounds)
@@ -259,7 +321,7 @@ namespace Gsplat
                 cs.EnableKeyword("UPDATE_BOUNDS");
             else
                 cs.DisableKeyword("UPDATE_BOUNDS");
-            cs.Dispatch(m_kernelInitOrder, (int)GsplatUtils.DivRoundUp(res.UploadedCount, 256), 1, 1);
+            GsplatUtils.Dispatch1D(cs, m_kernelInitOrder, res.UploadedCount);
         }
 
         public override void LoadFromPly(string plyPath, ProgressCallback progressCallback = null,

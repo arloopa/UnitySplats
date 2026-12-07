@@ -32,6 +32,14 @@ namespace Gsplat.Formats
             SourceCoordinates sourceCoordinates = SourceCoordinates.RUB,
             ProgressCallback progress = null)
         {
+            var sink = new GsplatDecodedDataSink();
+            ReadBundle(stream, sourceCoordinates, progress, sink);
+            return sink.Result;
+        }
+
+        internal static void ReadBundle(Stream stream, SourceCoordinates sourceCoordinates,
+            ProgressCallback progress, IGsplatDecodeSink sink)
+        {
             if (stream == null) throw new ArgumentNullException(nameof(stream));
             using var archive = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);
             var entries = archive.Entries
@@ -54,7 +62,7 @@ namespace Gsplat.Formats
             }
 
             string metadata = Encoding.UTF8.GetString(ReadEntry("meta.json"));
-            return ReadUnpacked(metadata, ReadEntry, sourceCoordinates, progress);
+            ReadUnpacked(metadata, ReadEntry, sourceCoordinates, progress, sink);
         }
 
         /// <param name="resolveFile">Resolves a filename from meta.json to its encoded bytes.</param>
@@ -63,6 +71,16 @@ namespace Gsplat.Formats
             SourceCoordinates sourceCoordinates = SourceCoordinates.RUB,
             ProgressCallback progress = null)
         {
+            var sink = new GsplatDecodedDataSink();
+            ReadUnpacked(metadata, resolveFile, sourceCoordinates, progress, sink);
+            return sink.Result;
+        }
+
+        /// <summary>Decodes unpacked SOG data into <paramref name="sink"/>, one splat at a time.</summary>
+        internal static void ReadUnpacked(string metadata, Func<string, byte[]> resolveFile,
+            SourceCoordinates sourceCoordinates, ProgressCallback progress, IGsplatDecodeSink sink)
+        {
+            if (sink == null) throw new ArgumentNullException(nameof(sink));
             if (string.IsNullOrWhiteSpace(metadata)) throw new ArgumentException("SOG metadata is empty.", nameof(metadata));
             if (resolveFile == null) throw new ArgumentNullException(nameof(resolveFile));
 
@@ -129,7 +147,8 @@ namespace Gsplat.Formats
 
             bool flipRows = DetermineVerticalFlip(quats, count);
             bool antialiased = root.OptionalBool("antialias", false);
-            var result = new GsplatDecodedData(count, (byte)shBands) { Antialiased = antialiased };
+            sink.Begin(count, (byte)shBands, antialiased);
+            var shValues = new Vector3[shCoefficients];
             var (px, py, pz) = GsplatUtils.AxisSigns(sourceCoordinates);
             float qxSign = py * pz;
             float qySign = px * pz;
@@ -151,24 +170,22 @@ namespace Gsplat.Formats
                 float ny = Mathf.Lerp(meansMin[1], meansMax[1], ((high.G << 8) | low.G) / 65535f);
                 float nz = Mathf.Lerp(meansMin[2], meansMax[2], ((high.B << 8) | low.B) / 65535f);
                 Vector3 position = new(px * Unlog(nx), py * Unlog(ny), pz * Unlog(nz));
-                result.Positions[i] = position;
                 boundsMin = Vector3.Min(boundsMin, position);
                 boundsMax = Vector3.Max(boundsMax, position);
 
                 float sx = version == 2 ? scaleCodebook[scalePixel.R] : Mathf.Lerp(scaleMin[0], scaleMax[0], scalePixel.R / 255f);
                 float sy = version == 2 ? scaleCodebook[scalePixel.G] : Mathf.Lerp(scaleMin[1], scaleMax[1], scalePixel.G / 255f);
                 float sz = version == 2 ? scaleCodebook[scalePixel.B] : Mathf.Lerp(scaleMin[2], scaleMax[2], scalePixel.B / 255f);
-                result.Scales[i] = new Vector3(Mathf.Exp(sx), Mathf.Exp(sy), Mathf.Exp(sz));
+                var scale = new Vector3(Mathf.Exp(sx), Mathf.Exp(sy), Mathf.Exp(sz));
 
                 Quaternion q = DecodeQuaternion(quatPixel);
                 var qWxyz = new Vector4(q.w, qxSign * q.x, qySign * q.y, qzSign * q.z).normalized;
-                result.Rotations[i] = qWxyz;
 
                 float dcR = version == 2 ? sh0Codebook[colorPixel.R] : Mathf.Lerp(sh0Min[0], sh0Max[0], colorPixel.R / 255f);
                 float dcG = version == 2 ? sh0Codebook[colorPixel.G] : Mathf.Lerp(sh0Min[1], sh0Max[1], colorPixel.G / 255f);
                 float dcB = version == 2 ? sh0Codebook[colorPixel.B] : Mathf.Lerp(sh0Min[2], sh0Max[2], colorPixel.B / 255f);
                 float alpha = version == 2 ? colorPixel.A / 255f : Sigmoid(Mathf.Lerp(sh0Min[3], sh0Max[3], colorPixel.A / 255f));
-                result.Colors[i] = new Vector4(dcR, dcG, dcB, alpha);
+                sink.SetSplat(i, position, scale, qWxyz, new Vector4(dcR, dcG, dcB, alpha));
 
                 if (shBands > 0)
                 {
@@ -185,16 +202,16 @@ namespace Gsplat.Formats
                         float g = version == 2 ? shCodebook[coefficient.G] : Mathf.Lerp(shMin, shMax, coefficient.G / 255f);
                         float b = version == 2 ? shCodebook[coefficient.B] : Mathf.Lerp(shMin, shMax, coefficient.B / 255f);
                         float sign = ShSign(sourceCoordinates, k);
-                        result.SHs[i * shCoefficients + k] = sign * new Vector3(r, g, b);
+                        shValues[k] = sign * new Vector3(r, g, b);
                     }
+                    sink.SetSH(i, shValues);
                 }
 
                 if ((i & 0x3fff) == 0) progress?.Invoke("Decoding SOG splats", i / (float)count);
             }
 
-            result.Bounds = new Bounds((boundsMin + boundsMax) * 0.5f, boundsMax - boundsMin);
+            sink.End(new Bounds((boundsMin + boundsMax) * 0.5f, boundsMax - boundsMin));
             progress?.Invoke("Decoding SOG splats", 1f);
-            return result;
         }
 
         static Dictionary<string, object> RequiredObject(Dictionary<string, object> root, string name) =>

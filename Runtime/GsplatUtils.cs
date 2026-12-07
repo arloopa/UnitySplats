@@ -12,7 +12,7 @@ namespace Gsplat
     public static class GsplatUtils
     {
         public const string k_PackagePath = "Packages/com.arloopa.unitysplats/";
-        public static readonly Version k_Version = new("2.1.2");
+        public static readonly Version k_Version = new("2.2.0");
         internal static readonly Version k_SettingsVersion = new("1.5.0");
         public const string k_VertexTextureKeyword = "GSPLAT_VERTEX_TEXTURES";
         public const string k_VertexBufferKeyword = "GSPLAT_VERTEX_BUFFERS";
@@ -68,6 +68,92 @@ namespace Gsplat
         /// </summary>
         internal static bool UsesOrderBuffer(GraphicsDeviceType type, int vertexBufferInputs) =>
             type == GraphicsDeviceType.WebGPU && vertexBufferInputs > 0;
+
+        /// <summary>Graphics APIs accept at most this many thread groups per dispatch dimension.</summary>
+        internal const uint k_MaxDispatchGroupsPerDimension = 65535;
+
+        /// <summary>
+        /// Unity's Mono runtime rejects any single managed array of 4 GiB or more, regardless of
+        /// free memory. Stay a little below that so array headers still fit.
+        /// </summary>
+        internal const long k_MaxManagedArrayBytes = (4L << 30) - (64L << 10);
+
+        static readonly int k_dispatchRowThreads = Shader.PropertyToID("_GsplatDispatchRowThreads");
+
+        /// <summary>
+        /// Splits a 1D launch of <paramref name="threadCount"/> threads into a 2D grid of thread
+        /// groups that stays within <see cref="k_MaxDispatchGroupsPerDimension"/> per dimension.
+        /// Kernels recover the linear index with <c>GsplatDispatchIndex</c> from GsplatDispatch.hlsl.
+        /// Returns (0, 0) when there is no work.
+        /// </summary>
+        internal static Vector2Int DispatchGrid(uint threadCount, uint groupSize, out uint rowThreads)
+        {
+            uint groups = DivRoundUp(threadCount, groupSize);
+            uint rows = DivRoundUp(groups, k_MaxDispatchGroupsPerDimension);
+            uint columns = rows == 0 ? 0 : DivRoundUp(groups, rows);
+            rowThreads = columns * groupSize;
+            return new Vector2Int((int)columns, (int)rows);
+        }
+
+        /// <summary>Dispatches one thread per element, past the 65,535-group limit when needed.</summary>
+        internal static void Dispatch1D(CommandBuffer cmd, ComputeShader shader, int kernel, uint threadCount,
+            uint groupSize = 256)
+        {
+            Vector2Int grid = DispatchGrid(threadCount, groupSize, out uint rowThreads);
+            if (grid.x == 0)
+                return;
+            cmd.SetComputeIntParam(shader, k_dispatchRowThreads, (int)rowThreads);
+            cmd.DispatchCompute(shader, kernel, grid.x, grid.y, 1);
+        }
+
+        /// <inheritdoc cref="Dispatch1D(CommandBuffer, ComputeShader, int, uint, uint)"/>
+        internal static void Dispatch1D(ComputeShader shader, int kernel, uint threadCount, uint groupSize = 256)
+        {
+            Vector2Int grid = DispatchGrid(threadCount, groupSize, out uint rowThreads);
+            if (grid.x == 0)
+                return;
+            shader.SetInt(k_dispatchRowThreads, (int)rowThreads);
+            shader.Dispatch(kernel, grid.x, grid.y, 1);
+        }
+
+        /// <summary>Rounds an element count up to whole instances without float rounding.</summary>
+        internal static int InstanceCount(uint elementCount, uint instanceSize) =>
+            (int)DivRoundUp(elementCount, Math.Max(1u, instanceSize));
+
+        /// <summary>
+        /// Throws a clear error, instead of Mono's bare OutOfMemoryException, when one managed
+        /// array would reach the 4 GiB per-array limit.
+        /// </summary>
+        internal static void EnsureManagedArrayFits(long elementCount, int elementBytes, string description,
+            string remedy)
+        {
+            long bytes = elementCount * elementBytes;
+            if (elementCount <= int.MaxValue && bytes <= k_MaxManagedArrayBytes)
+                return;
+            throw new NotSupportedException(
+                $"{description} needs {bytes / (double)(1L << 30):F2} GiB in one array, but Unity can allocate " +
+                $"at most 4 GiB per array. {remedy}");
+        }
+
+        /// <summary>
+        /// Returns <paramref name="elementCount"/> as a GraphicsBuffer count, or throws a clear error
+        /// when the buffer would exceed this device's maximum buffer size.
+        /// </summary>
+        internal static int CheckedGraphicsBufferCount(long elementCount, int stride, string description,
+            string remedy)
+        {
+            if (elementCount > int.MaxValue)
+                throw new NotSupportedException(
+                    $"{description} needs {elementCount:N0} GPU buffer elements, above the " +
+                    $"{int.MaxValue:N0}-element limit. {remedy}");
+            long bytes = elementCount * stride;
+            long maxBytes = SystemInfo.maxGraphicsBufferSize;
+            if (maxBytes > 0 && bytes > maxBytes)
+                throw new NotSupportedException(
+                    $"{description} needs a {bytes / 1048576.0:N0} MB GPU buffer, but " +
+                    $"{SystemInfo.graphicsDeviceName} allows at most {maxBytes / 1048576.0:N0} MB per buffer. {remedy}");
+            return (int)elementCount;
+        }
 
         // Active scene objects in no particular order. Unity 6000.6 deprecates the
         // FindObjectsSortMode overloads; older versions lack the replacement overload.

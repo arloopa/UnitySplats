@@ -1,6 +1,6 @@
 # UnitySplats
 
-[![Version](https://img.shields.io/badge/version-v2.1.2-blue.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v2.2.0-blue.svg)](./CHANGELOG.md)
 [![Unity](https://img.shields.io/badge/Unity-6000.0%2B-black.svg)](https://unity.com/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE.md)
 
@@ -97,6 +97,19 @@ The tree, selection buffer and sorting scratch add CPU memory proportional to sp
 The GPU radix path requires wave/subgroup operations and compatible compute workgroup limits. The CPU fallback retains instanced GPU drawing, but disables global multi-renderer merge and compute cutouts. It keeps one sort order per renderer and prioritizes a game camera, so substantially different simultaneous camera viewpoints share that order.
 
 Cross-renderer sorting is enabled by default. It globally depth-orders splats from overlapping renderers and draws them as one merged scene when all active renderers are fully uploaded, Spark-packed, use the same GameObject layer, keep the default render order, and fit the packed renderer/index limits. Configure it from `Project Settings > Gsplat`. Other configurations fall back to separate draw calls.
+
+### Large scenes
+
+PLY, SPZ and SOG files import straight into the packed asset, so a Spark import needs little more memory than the finished asset. Approximate limits for one asset or renderer:
+
+| Limit | Splats |
+|---|---|
+| Spark import (16-byte packed arrays, Unity's 4 GiB per-array limit) | 268 million |
+| GPU radix sort (Direct3D 12, Vulkan, Metal) | 251,654,400 |
+| Uncompressed import at SH degree 3 / 4 | 23.8 million / 14.9 million |
+| One renderer inside a cross-renderer merged draw (24-bit splat IDs) | 16,777,216 |
+
+A renderer above the merged-draw limit is drawn on its own. Each GPU buffer must also fit the device's maximum buffer size, which can lower these numbers on some devices; UnitySplats reports the exact sizes when it does. Spark uses 16 bytes per splat plus 8, 24, 40 or 56 bytes of SH at degrees 1–4, and GPU sorting adds about 16 bytes per splat, so a 33-million-splat SH 3 scene uses about 2.4 GB of VRAM. Use Direct3D 12 or Vulkan on Windows for large scenes: Direct3D 11 and OpenGL sort on the CPU, which takes much longer per frame at this size.
 
 ## Requirements
 

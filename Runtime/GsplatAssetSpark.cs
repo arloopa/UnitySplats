@@ -96,45 +96,106 @@ namespace Gsplat
             var shBandData = new float[9 * 3];
             for (int i = 0; i < data.Count; i++)
             {
-                for (int band = 1, coefficientOffset = 0; band <= SHBands; band++)
-                {
-                    int bandSize = band * 2 + 1;
-                    Array.Clear(shBandData, 0, shBandData.Length);
-                    for (int k = 0; k < bandSize; k++)
-                    {
-                        Vector3 coefficient = data.SHs[i * coefficientCount + coefficientOffset + k];
-                        shBandData[k * 3] = coefficient.x;
-                        shBandData[k * 3 + 1] = coefficient.y;
-                        shBandData[k * 3 + 2] = coefficient.z;
-                    }
-
-                    if (band == 1) PackSH1(shBandData, PackedSH1.AsSpan(i * 2, 2));
-                    if (band == 2) PackSH2(shBandData, PackedSH2.AsSpan(i * 4, 4));
-                    if (band == 3) PackSH3(shBandData, PackedSH3.AsSpan(i * 4, 4));
-                    if (band == 4) PackSH4(shBandData, PackedSH4.AsSpan(i * 4, 4));
-                    coefficientOffset += bandSize;
-                }
-
-                Vector4 sourceColor = data.Colors[i];
-                float alpha = Mathf.Clamp(sourceColor.w, 1e-6f, 1f - 1e-6f);
-                var packedColor = new Vector4(sourceColor.x, sourceColor.y, sourceColor.z,
-                    Mathf.Log(alpha / (1f - alpha)));
-                Vector3 sourceScale = data.Scales[i];
-                var logScale = new Vector3(
-                    Mathf.Log(Mathf.Max(sourceScale.x, 1e-30f)),
-                    Mathf.Log(Mathf.Max(sourceScale.y, 1e-30f)),
-                    Mathf.Log(Mathf.Max(sourceScale.z, 1e-30f)));
-                Vector4 sourceRotation = data.Rotations[i];
-                // The render shaders consume WXYZ. PackSplat's Quaternion parameter is used as
-                // a four-component transport here, so place WXYZ directly in its x/y/z/w fields.
-                var rotation = new Quaternion(sourceRotation.x, sourceRotation.y, sourceRotation.z,
-                    sourceRotation.w);
-                PackedSplats[i] = PackSplat(packedColor, data.Positions[i], logScale, rotation);
+                if (coefficientCount > 0)
+                    PackDecodedSH(i, data.SHs.AsSpan(i * coefficientCount, coefficientCount), shBandData);
+                PackedSplats[i] = PackDecodedSplat(data.Positions[i], data.Scales[i], data.Rotations[i],
+                    data.Colors[i]);
 
                 if ((i & 0x3fff) == 0)
                     progressCallback?.Invoke("Packing splats", i / (float)Math.Max(1, data.Count));
             }
             progressCallback?.Invoke("Packing splats", 1f);
+        }
+
+        internal override IGsplatDecodeSink CreateDecodeSink(ProgressCallback progressCallback) =>
+            new DecodeSink(this);
+
+        /// <summary>Packs splats as a reader decodes them, without a full-precision intermediate copy.</summary>
+        sealed class DecodeSink : IGsplatDecodeSink
+        {
+            readonly GsplatAssetSpark m_asset;
+            readonly float[] m_shBandData = new float[9 * 3];
+            int m_coefficientCount;
+
+            public DecodeSink(GsplatAssetSpark asset) => m_asset = asset;
+
+            public void Begin(int count, byte shBands, bool antialiased)
+            {
+                if (count < 0)
+                    throw new ArgumentOutOfRangeException(nameof(count), "Splat count cannot be negative.");
+                if (shBands > 4)
+                    throw new ArgumentOutOfRangeException(nameof(shBands), "SH band count must be between 0 and 4.");
+                // The largest packed Spark arrays use 16 bytes per splat.
+                GsplatUtils.EnsureManagedArrayFits(count, 16, $"Spark data for {count:N0} splats",
+                    "Split the file into smaller parts.");
+
+                m_asset.SplatCount = (uint)count;
+                m_asset.SHBands = shBands;
+                m_asset.Antialiased = antialiased;
+                m_asset.Bounds = new Bounds(Vector3.zero, Vector3.zero);
+                m_coefficientCount = GsplatUtils.SHBandsToCoefficientCount(shBands);
+                m_asset.Allocate();
+            }
+
+            public void SetSplat(int index, Vector3 position, Vector3 scale, Vector4 rotation, Vector4 color)
+            {
+                GsplatDecodedData.ValidateSplat(index, position, scale, rotation, color);
+                m_asset.PackedSplats[index] = PackDecodedSplat(position, scale, rotation, color);
+            }
+
+            public void SetSH(int index, ReadOnlySpan<Vector3> coefficients)
+            {
+                if (coefficients.Length != m_coefficientCount)
+                    throw new ArgumentException(
+                        $"Expected {m_coefficientCount} SH coefficients for splat {index}, got {coefficients.Length}.",
+                        nameof(coefficients));
+                for (int k = 0; k < coefficients.Length; k++)
+                    GsplatDecodedData.ValidateSHCoefficient((long)index * m_coefficientCount + k, coefficients[k]);
+                m_asset.PackDecodedSH(index, coefficients, m_shBandData);
+            }
+
+            public void End(Bounds bounds)
+            {
+                GsplatDecodedData.ValidateBounds(bounds);
+                m_asset.Bounds = bounds;
+            }
+        }
+
+        /// <param name="shBandData">Scratch space for one band: 9 coefficients x 3 channels.</param>
+        void PackDecodedSH(int index, ReadOnlySpan<Vector3> coefficients, float[] shBandData)
+        {
+            for (int band = 1, coefficientOffset = 0; band <= SHBands; band++)
+            {
+                int bandSize = band * 2 + 1;
+                Array.Clear(shBandData, 0, shBandData.Length);
+                for (int k = 0; k < bandSize; k++)
+                {
+                    Vector3 coefficient = coefficients[coefficientOffset + k];
+                    shBandData[k * 3] = coefficient.x;
+                    shBandData[k * 3 + 1] = coefficient.y;
+                    shBandData[k * 3 + 2] = coefficient.z;
+                }
+
+                if (band == 1) PackSH1(shBandData, PackedSH1.AsSpan(index * 2, 2));
+                if (band == 2) PackSH2(shBandData, PackedSH2.AsSpan(index * 4, 4));
+                if (band == 3) PackSH3(shBandData, PackedSH3.AsSpan(index * 4, 4));
+                if (band == 4) PackSH4(shBandData, PackedSH4.AsSpan(index * 4, 4));
+                coefficientOffset += bandSize;
+            }
+        }
+
+        static uint4 PackDecodedSplat(Vector3 position, Vector3 scale, Vector4 rotation, Vector4 color)
+        {
+            float alpha = Mathf.Clamp(color.w, 1e-6f, 1f - 1e-6f);
+            var packedColor = new Vector4(color.x, color.y, color.z, Mathf.Log(alpha / (1f - alpha)));
+            var logScale = new Vector3(
+                Mathf.Log(Mathf.Max(scale.x, 1e-30f)),
+                Mathf.Log(Mathf.Max(scale.y, 1e-30f)),
+                Mathf.Log(Mathf.Max(scale.z, 1e-30f)));
+            // The render shaders consume WXYZ. PackSplat's Quaternion parameter is used as
+            // a four-component transport here, so place WXYZ directly in its x/y/z/w fields.
+            var packedRotation = new Quaternion(rotation.x, rotation.y, rotation.z, rotation.w);
+            return PackSplat(packedColor, position, logScale, packedRotation);
         }
 
         public override GsplatResource CreateResource()
@@ -287,7 +348,7 @@ namespace Gsplat
             cmd.SetComputeBufferParam(cs, kernelCalcDepthSpark, k_packedSplatsBuffer, res.PackedSplatsBuffer);
             cmd.SetComputeBufferParam(cs, kernelCalcDepthSpark, k_depthBuffer, sorterResource.InputKeys);
             cmd.SetComputeBufferParam(cs, kernelCalcDepthSpark, k_orderBuffer, sorterResource.OrderBuffer);
-            cmd.DispatchCompute(cs, kernelCalcDepthSpark, (int)GsplatUtils.DivRoundUp(activeCount, 256), 1, 1);
+            GsplatUtils.Dispatch1D(cmd, cs, kernelCalcDepthSpark, activeCount);
         }
 
         public override void InitOrder(ISorterResource sorterResource, GsplatResource resource, bool updateBounds)
@@ -302,7 +363,7 @@ namespace Gsplat
                 cs.EnableKeyword("UPDATE_BOUNDS");
             else
                 cs.DisableKeyword("UPDATE_BOUNDS");
-            cs.Dispatch(m_kernelInitOrder, (int)GsplatUtils.DivRoundUp(res.UploadedCount, 256), 1, 1);
+            GsplatUtils.Dispatch1D(cs, m_kernelInitOrder, res.UploadedCount);
         }
 
         public override void LoadFromPly(string plyPath, ProgressCallback progressCallback = null,

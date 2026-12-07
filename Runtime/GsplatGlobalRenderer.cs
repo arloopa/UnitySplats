@@ -414,7 +414,7 @@ namespace Gsplat
             cs.SetInt(k_dstElementOffset, (int)dstOff);
             cs.SetBuffer(m_kernelCopyUint4, k_srcUint4, src);
             cs.SetBuffer(m_kernelCopyUint4, k_dstUint4, dst);
-            cs.Dispatch(m_kernelCopyUint4, (int)GsplatUtils.DivRoundUp(count, 256), 1, 1);
+            GsplatUtils.Dispatch1D(cs, m_kernelCopyUint4, count);
         }
 
         void CopyUint2(GraphicsBuffer src, GraphicsBuffer dst, uint count, uint dstOff)
@@ -424,7 +424,7 @@ namespace Gsplat
             cs.SetInt(k_dstElementOffset, (int)dstOff);
             cs.SetBuffer(m_kernelCopyUint2, k_srcUint2, src);
             cs.SetBuffer(m_kernelCopyUint2, k_dstUint2, dst);
-            cs.Dispatch(m_kernelCopyUint2, (int)GsplatUtils.DivRoundUp(count, 256), 1, 1);
+            GsplatUtils.Dispatch1D(cs, m_kernelCopyUint2, count);
         }
 
         // -----------------------------------------------------------------------
@@ -454,8 +454,7 @@ namespace Gsplat
                     m_packScratchOrders);
                 cmd.SetComputeBufferParam(m_globalMaterial.MergeShader, m_kernelPackOrders, k_packedDepths,
                     m_packScratchDepths);
-                cmd.DispatchCompute(m_globalMaterial.MergeShader, m_kernelPackOrders,
-                    (int)GsplatUtils.DivRoundUp(cnt, 256), 1, 1);
+                GsplatUtils.Dispatch1D(cmd, m_globalMaterial.MergeShader, m_kernelPackOrders, cnt);
             }
 
             // Step 2: cascaded 2-way merges. The packed buffer remains immutable: each
@@ -511,8 +510,7 @@ namespace Gsplat
                 if (!isFinal)
                     cmd.SetComputeBufferParam(m_globalMaterial.MergeShader, kernel, k_outputDepths, dstDepths);
 
-                cmd.DispatchCompute(m_globalMaterial.MergeShader, kernel, (int)GsplatUtils.DivRoundUp(total, 256), 1,
-                    1);
+                GsplatUtils.Dispatch1D(cmd, m_globalMaterial.MergeShader, kernel, total);
 
                 mergedCount = total;
                 mergedOffset = 0; // output always starts at 0 in the destination buffer
@@ -575,7 +573,7 @@ namespace Gsplat
                 layer = m_globalLayer
             };
 
-            int instances = Mathf.CeilToInt(m_totalRemainingCount / (float)GsplatSettings.Instance.SplatInstanceSize);
+            int instances = GsplatUtils.InstanceCount(m_totalRemainingCount, GsplatSettings.Instance.SplatInstanceSize);
             Graphics.RenderMeshPrimitives(rp, GsplatSettings.Instance.Mesh, 0, instances);
         }
 

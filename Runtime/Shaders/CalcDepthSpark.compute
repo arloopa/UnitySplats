@@ -5,6 +5,8 @@
 
 #pragma kernel CalcDepthSpark
 
+#include "GsplatDispatch.hlsl"
+
 #define GSPLAT_SKINNING_POSITION_ONLY
 #include "GsplatSkinning.hlsl"
 
@@ -17,7 +19,7 @@ RWStructuredBuffer<float> _DepthBuffer;
 [numthreads(GROUP_SIZE,1,1)]
 void CalcDepthSpark(uint3 id : SV_DispatchThreadID)
 {
-    uint idx = id.x;
+    uint idx = GsplatDispatchIndex(id);
     if (idx >= _SplatCount)
         return;
 

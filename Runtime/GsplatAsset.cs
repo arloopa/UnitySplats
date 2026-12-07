@@ -162,6 +162,14 @@ namespace Gsplat
         /// <summary>Populates this asset from the common decoded representation used by all format readers.</summary>
         public abstract void LoadFromDecoded(GsplatDecodedData data, ProgressCallback progressCallback = null);
 
+        /// <summary>
+        /// Returns a sink that populates this asset while a reader decodes, one splat at a time.
+        /// Built-in assets pack straight into their own storage; other asset types buffer the
+        /// file and then call <see cref="LoadFromDecoded"/>.
+        /// </summary>
+        internal virtual IGsplatDecodeSink CreateDecodeSink(ProgressCallback progressCallback) =>
+            new GsplatBufferedDecodeSink(this, progressCallback);
+
         public virtual void LoadFromPlyBytes(byte[] plyBytes, ProgressCallback progressCallback = null,
             SourceCoordinates sourceCoordinates = SourceCoordinates.RUF)
             => throw new NotSupportedException($"{GetType().Name} does not support loading PLY from bytes.");

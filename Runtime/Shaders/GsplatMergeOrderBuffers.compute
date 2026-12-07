@@ -26,6 +26,8 @@
 #pragma kernel MergeTwo
 #pragma kernel MergeTwoWithDepth
 
+#include "GsplatDispatch.hlsl"
+
 // -----------------------------------------------------------------------
 // PackRendererOrders
 // Packs one renderer's raw OrderBuffer and InputKeys into a shared scratch
@@ -43,7 +45,7 @@ uint _DstOffset;     // element start index in the scratch buffers
 [numthreads(GROUP_SIZE, 1, 1)]
 void PackRendererOrders(uint3 id : SV_DispatchThreadID)
 {
-    uint i = id.x;
+    uint i = GsplatDispatchIndex(id);
     if (i >= _SrcCount) return;
     _PackedOrders[_DstOffset + i] = (_RendererIdx << 24u) | (_RawOrders[i] & 0x00FFFFFFu);
     _PackedDepths[_DstOffset + i] = _RawDepths[i];
@@ -99,7 +101,7 @@ uint MergePathSplit(uint p)
 [numthreads(GROUP_SIZE, 1, 1)]
 void MergeTwo(uint3 id : SV_DispatchThreadID)
 {
-    uint p     = id.x;
+    uint p     = GsplatDispatchIndex(id);
     uint total = _CountA + _CountB;
     if (p >= total) return;
 
@@ -116,7 +118,7 @@ void MergeTwo(uint3 id : SV_DispatchThreadID)
 [numthreads(GROUP_SIZE, 1, 1)]
 void MergeTwoWithDepth(uint3 id : SV_DispatchThreadID)
 {
-    uint p     = id.x;
+    uint p     = GsplatDispatchIndex(id);
     uint total = _CountA + _CountB;
     if (p >= total) return;
 

@@ -35,6 +35,12 @@ namespace Gsplat
             if (shBands > 4)
                 throw new ArgumentOutOfRangeException(nameof(shBands), "SH band count must be between 0 and 4.");
 
+            long shCount = (long)count * GsplatUtils.SHBandsToCoefficientCount(shBands);
+            GsplatUtils.EnsureManagedArrayFits(shCount, 12,
+                $"Decoded SH data for {count:N0} splats at SH degree {shBands}",
+                "Load the file with GsplatRuntimeLoader or the importer, which pack PLY, SPZ and SOG " +
+                "splats without this intermediate copy.");
+
             Count = count;
             SHBands = shBands;
             Antialiased = antialiased;
@@ -42,8 +48,6 @@ namespace Gsplat
             Scales = new Vector3[count];
             Rotations = new Vector4[count];
             Colors = new Vector4[count];
-
-            int shCount = checked(count * GsplatUtils.SHBandsToCoefficientCount(shBands));
             SHs = shCount == 0 ? Array.Empty<Vector3>() : new Vector3[shCount];
             Bounds = new Bounds(Vector3.zero, Vector3.zero);
         }
@@ -75,26 +79,41 @@ namespace Gsplat
             ValidateLength(SHs, expectedShCount, nameof(SHs));
 
             for (int i = 0; i < Count; ++i)
-            {
-                if (!IsFinite(Positions[i]))
-                    throw new InvalidDataException($"Decoded position {i} contains a non-finite value.");
-                if (!IsFinite(Scales[i]) || Scales[i].x < 0f || Scales[i].y < 0f || Scales[i].z < 0f)
-                    throw new InvalidDataException($"Decoded linear scale {i} must be finite and non-negative.");
-                if (!IsFinite(Rotations[i]) || Rotations[i].sqrMagnitude <= 1e-20f)
-                    throw new InvalidDataException($"Decoded WXYZ rotation {i} is invalid.");
-                if (!IsFinite(Colors[i]) || Colors[i].w < 0f || Colors[i].w > 1f)
-                    throw new InvalidDataException(
-                        $"Decoded DC/opacity value {i} must be finite with activated alpha in [0, 1].");
-            }
+                ValidateSplat(i, Positions[i], Scales[i], Rotations[i], Colors[i]);
 
             for (int i = 0; i < SHs.Length; ++i)
-            {
-                if (!IsFinite(SHs[i]))
-                    throw new InvalidDataException($"Decoded SH coefficient {i} contains a non-finite value.");
-            }
+                ValidateSHCoefficient(i, SHs[i]);
 
-            if (!IsFinite(Bounds.center) || !IsFinite(Bounds.extents) ||
-                Bounds.extents.x < 0f || Bounds.extents.y < 0f || Bounds.extents.z < 0f)
+            ValidateBounds(Bounds);
+        }
+
+        // Per-element checks shared with the streaming import sinks, so both paths accept and
+        // reject exactly the same data with the same messages.
+        internal static void ValidateSplat(int index, Vector3 position, Vector3 scale, Vector4 rotation,
+            Vector4 color)
+        {
+            if (!IsFinite(position))
+                throw new InvalidDataException($"Decoded position {index} contains a non-finite value.");
+            if (!IsFinite(scale) || scale.x < 0f || scale.y < 0f || scale.z < 0f)
+                throw new InvalidDataException($"Decoded linear scale {index} must be finite and non-negative.");
+            if (!IsFinite(rotation) || rotation.sqrMagnitude <= 1e-20f)
+                throw new InvalidDataException($"Decoded WXYZ rotation {index} is invalid.");
+            if (!IsFinite(color) || color.w < 0f || color.w > 1f)
+                throw new InvalidDataException(
+                    $"Decoded DC/opacity value {index} must be finite with activated alpha in [0, 1].");
+        }
+
+        /// <param name="flatIndex">The coefficient's index in <see cref="SHs"/>.</param>
+        internal static void ValidateSHCoefficient(long flatIndex, Vector3 coefficient)
+        {
+            if (!IsFinite(coefficient))
+                throw new InvalidDataException($"Decoded SH coefficient {flatIndex} contains a non-finite value.");
+        }
+
+        internal static void ValidateBounds(Bounds bounds)
+        {
+            if (!IsFinite(bounds.center) || !IsFinite(bounds.extents) ||
+                bounds.extents.x < 0f || bounds.extents.y < 0f || bounds.extents.z < 0f)
                 throw new InvalidDataException("Decoded bounds are invalid.");
         }
 

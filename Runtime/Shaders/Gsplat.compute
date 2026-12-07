@@ -22,6 +22,8 @@
 #pragma kernel Scan
 #pragma kernel Downsweep
 
+#include "GsplatDispatch.hlsl"
+
 // GPU sorting needs wave ops
 #pragma require wavebasic
 #pragma require waveballot
@@ -32,7 +34,7 @@
 [numthreads(GROUP_SIZE,1,1)]
 void InitPayload(uint3 id : SV_DispatchThreadID)
 {
-    uint idx = id.x;
+    uint idx = GsplatDispatchIndex(id);
     if (idx >= e_numKeys)
         return;
 

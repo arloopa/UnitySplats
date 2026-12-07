@@ -678,7 +678,7 @@ namespace Gsplat
             };
 
             Graphics.RenderMeshPrimitives(rp, GsplatSettings.Instance.Mesh, 0,
-                Mathf.CeilToInt(drawCount / (float)GsplatSettings.Instance.SplatInstanceSize));
+                GsplatUtils.InstanceCount(drawCount, GsplatSettings.Instance.SplatInstanceSize));
         }
     }
 }

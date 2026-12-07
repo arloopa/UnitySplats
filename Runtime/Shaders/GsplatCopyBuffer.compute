@@ -9,6 +9,8 @@
 #pragma kernel CopyUint4
 #pragma kernel CopyUint2
 
+#include "GsplatDispatch.hlsl"
+
 // --- uint4 copy (PackedSplatsBuffer, SH2Buffer, SH3Buffer) ---
 StructuredBuffer<uint4>   _SrcUint4;
 RWStructuredBuffer<uint4> _DstUint4;
@@ -18,7 +20,7 @@ uint _DstElementOffset; // destination start index in elements
 [numthreads(GROUP_SIZE, 1, 1)]
 void CopyUint4(uint3 id : SV_DispatchThreadID)
 {
-    uint i = id.x;
+    uint i = GsplatDispatchIndex(id);
     if (i >= _SrcElementCount) return;
     _DstUint4[_DstElementOffset + i] = _SrcUint4[i];
 }
@@ -31,7 +33,7 @@ RWStructuredBuffer<uint2> _DstUint2;
 [numthreads(GROUP_SIZE, 1, 1)]
 void CopyUint2(uint3 id : SV_DispatchThreadID)
 {
-    uint i = id.x;
+    uint i = GsplatDispatchIndex(id);
     if (i >= _SrcElementCount) return;
     _DstUint2[_DstElementOffset + i] = _SrcUint2[i];
 }

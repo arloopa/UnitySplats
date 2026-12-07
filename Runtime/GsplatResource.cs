@@ -98,17 +98,25 @@ namespace Gsplat
             }
             // Vector3 stays compact in serialized CPU assets, but GPU elements use a
             // cross-API-safe float4 stride. Upload expands through bounded staging.
-            PositionBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, (int)splatCount,
+            // Check every size before allocating so a failure does not leak earlier buffers.
+            const string remedy = "Import large assets with Spark compression instead.";
+            int splatElements = GsplatUtils.CheckedGraphicsBufferCount(splatCount, k_float4Stride,
+                $"Uncompressed splat data for {splatCount:N0} splats", remedy);
+            int shElements = shBands > 0
+                ? GsplatUtils.CheckedGraphicsBufferCount(
+                    (long)GsplatUtils.SHBandsToCoefficientCount(shBands) * splatCount, k_float4Stride,
+                    $"Uncompressed SH data for {splatCount:N0} splats at SH degree {shBands}", remedy)
+                : 0;
+            PositionBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, splatElements,
                 k_float4Stride);
-            ScaleBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, (int)splatCount,
+            ScaleBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, splatElements,
                 k_float4Stride);
-            RotationBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, (int)splatCount,
+            RotationBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, splatElements,
                 k_float4Stride);
-            ColorBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, (int)splatCount,
+            ColorBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, splatElements,
                 k_float4Stride);
             if (shBands > 0)
-                SHBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured,
-                    GsplatUtils.SHBandsToCoefficientCount(shBands) * (int)splatCount, k_float4Stride);
+                SHBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, shElements, k_float4Stride);
         }
 
         public override void Dispose()
@@ -176,19 +184,22 @@ namespace Gsplat
                         GraphicsFormat.R8G8B8A8_UNorm, "Gsplat.SH4.Texture");
                 return;
             }
-            PackedSplatsBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, (int)splatCount,
+            // The largest Spark buffers use 16 bytes per splat.
+            int elements = GsplatUtils.CheckedGraphicsBufferCount(splatCount, sizeof(uint) * 4,
+                $"Spark splat data for {splatCount:N0} splats", "Split the asset into smaller parts.");
+            PackedSplatsBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, elements,
                 sizeof(uint) * 4);
             if (shBands >= 1)
-                PackedSH1Buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, (int)splatCount,
+                PackedSH1Buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, elements,
                     sizeof(uint) * 2);
             if (shBands >= 2)
-                PackedSH2Buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, (int)splatCount,
+                PackedSH2Buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, elements,
                     sizeof(uint) * 4);
             if (shBands >= 3)
-                PackedSH3Buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, (int)splatCount,
+                PackedSH3Buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, elements,
                     sizeof(uint) * 4);
             if (shBands >= 4)
-                PackedSH4Buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, (int)splatCount,
+                PackedSH4Buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, elements,
                     sizeof(uint) * 4);
         }
 
