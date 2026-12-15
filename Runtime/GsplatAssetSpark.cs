@@ -113,9 +113,14 @@ namespace Gsplat
         /// <summary>Packs splats as a reader decodes them, without a full-precision intermediate copy.</summary>
         sealed class DecodeSink : IGsplatDecodeSink
         {
+            // SetSplat/SetSH write distinct indices of the packed arrays, so readers may call
+            // them concurrently. The SH band scratch is per-thread, never shared between splats.
+            [ThreadStatic] static float[] s_shBandData;
+
             readonly GsplatAssetSpark m_asset;
-            readonly float[] m_shBandData = new float[9 * 3];
             int m_coefficientCount;
+
+            public bool SupportsParallelWrites => true;
 
             public DecodeSink(GsplatAssetSpark asset) => m_asset = asset;
 
@@ -151,7 +156,8 @@ namespace Gsplat
                         nameof(coefficients));
                 for (int k = 0; k < coefficients.Length; k++)
                     GsplatDecodedData.ValidateSHCoefficient((long)index * m_coefficientCount + k, coefficients[k]);
-                m_asset.PackDecodedSH(index, coefficients, m_shBandData);
+                s_shBandData ??= new float[9 * 3];
+                m_asset.PackDecodedSH(index, coefficients, s_shBandData);
             }
 
             public void End(Bounds bounds)

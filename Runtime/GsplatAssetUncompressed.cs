@@ -78,6 +78,9 @@ namespace Gsplat
             readonly GsplatAssetUncompressed m_asset;
             int m_coefficientCount;
 
+            // Every write targets a distinct index of the asset's arrays; no shared scratch.
+            public bool SupportsParallelWrites => true;
+
             public DecodeSink(GsplatAssetUncompressed asset) => m_asset = asset;
 
             public void Begin(int count, byte shBands, bool antialiased)
