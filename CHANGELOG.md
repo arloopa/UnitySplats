@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Opt-out CPU-parallel SOG decoding. WebP images now decode concurrently and the per-splat loop runs in contiguous chunks across thread-pool workers, so large SOG files load several times faster. Decoded output is bit-identical to the serial path; `GsplatDecodeOptions.UseParallelDecode` (default true) and `GsplatDecodeOptions.MaxDecodeWorkers` control it, and WebGL players always decode serially.
+- Opt-out CPU-parallel SOG decoding. WebP images now decode concurrently and the per-splat loop runs in contiguous chunks across thread-pool workers, so large SOG files load several times faster. Spark's `LoadFromDecoded` packing loop (buffered APIs, GLB, editor import) is chunk-parallel as well. Decoded output is bit-identical to the serial path; `GsplatDecodeOptions.UseParallelDecode` (default true) and `GsplatDecodeOptions.MaxDecodeWorkers` control it, and WebGL players always decode serially.
 
 ## [2.2.0] - 2026-12-07
 

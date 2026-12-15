@@ -82,6 +82,8 @@ namespace Gsplat
                 PackedSH4 = new uint[SplatCount * 4];
         }
 
+        [ThreadStatic] static float[] s_packScratch;
+
         public override void LoadFromDecoded(GsplatDecodedData data, ProgressCallback progressCallback = null)
         {
             if (data == null) throw new ArgumentNullException(nameof(data));
@@ -93,17 +95,20 @@ namespace Gsplat
             Allocate();
 
             int coefficientCount = GsplatUtils.SHBandsToCoefficientCount(SHBands);
-            var shBandData = new float[9 * 3];
-            for (int i = 0; i < data.Count; i++)
+            // Packing is independent per splat index, so contiguous chunks may run on workers;
+            // the SH band scratch is per-thread. Output is bit-identical to a serial loop
+            // (see GsplatDecodeOptions).
+            GsplatParallel.ForRange(data.Count, (start, end) =>
             {
-                if (coefficientCount > 0)
-                    PackDecodedSH(i, data.SHs.AsSpan(i * coefficientCount, coefficientCount), shBandData);
-                PackedSplats[i] = PackDecodedSplat(data.Positions[i], data.Scales[i], data.Rotations[i],
-                    data.Colors[i]);
-
-                if ((i & 0x3fff) == 0)
-                    progressCallback?.Invoke("Packing splats", i / (float)Math.Max(1, data.Count));
-            }
+                s_packScratch ??= new float[9 * 3];
+                for (int i = start; i < end; i++)
+                {
+                    if (coefficientCount > 0)
+                        PackDecodedSH(i, data.SHs.AsSpan(i * coefficientCount, coefficientCount), s_packScratch);
+                    PackedSplats[i] = PackDecodedSplat(data.Positions[i], data.Scales[i], data.Rotations[i],
+                        data.Colors[i]);
+                }
+            }, progressCallback, "Packing splats");
             progressCallback?.Invoke("Packing splats", 1f);
         }
 
