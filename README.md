@@ -111,34 +111,6 @@ PLY, SPZ and SOG files import straight into the packed asset, so a Spark import 
 
 A renderer above the merged-draw limit is drawn on its own. Each GPU buffer must also fit the device's maximum buffer size, which can lower these numbers on some devices; UnitySplats reports the exact sizes when it does. Spark uses 16 bytes per splat plus 8, 24, 40 or 56 bytes of SH at degrees 1–4, and GPU sorting adds about 16 bytes per splat, so a 33-million-splat SH 3 scene uses about 2.4 GB of VRAM. Use Direct3D 12 or Vulkan on Windows for large scenes: Direct3D 11 and OpenGL sort on the CPU, which takes much longer per frame at this size.
 
-### Tested hardware
-
-Measured with UnitySplats 2.2.0 in a Windows player build. Every size loaded, uploaded and drew all of its splats with no errors.
-
-| Component | Tested configuration |
-|---|---|
-| CPU | Intel Core i7-10700 (8 cores, 16 threads) |
-| GPU | NVIDIA GeForce RTX 3060, 12 GB VRAM, driver 616.92 |
-| RAM | 32 GB |
-| OS | Windows 11 (build 22631) |
-| Unity | 6000.6.0f1 player, Built-in Render Pipeline, Direct3D 12, Mono |
-
-| Splats (SH degree 3, Spark) | Load time | Frame time | FPS | VRAM | Process RAM |
-|---|---|---|---|---|---|
-| 1 million | 6 s | 4.6 ms | 220 | 62 MB | 0.9 GB |
-| 5 million | 28 s | 21 ms | 47 | 0.3 GB | 1.4 GB |
-| 10 million | 59 s | 42 ms | 24 | 0.7 GB | 2.1 GB |
-| 20 million | 113 s | 84 ms | 12 | 1.3 GB | 3.5 GB |
-| 33.3 million | 189 s | 139 ms | 7.2 | 2.2 GB | 5.3 GB |
-| 50 million | 283 s | 211 ms | 4.8 | 3.4 GB | 7.6 GB |
-
-How these were measured:
-
-- **Scene:** synthetic splats with random positions, colors and SH in a 20 m cube, covering about 70% of a 1920×1080 view. The camera orbits continuously, so every frame is re-sorted (`Sort Mode: Always`). Each size ran in a fresh process; times are averages over 300 frames after a warm-up.
-- **Load time:** `GsplatRuntimeLoader` reading a standard binary PLY (236 bytes per splat), measured with 2.2.0. Importing a real 7.9 GB, 33.3-million-splat PLY in the Editor took about the same time (187 s). From 2.3.0, decoding uses all CPU cores: in a back-to-back comparison on this machine, PLY and SOG files loaded about 5–7× faster than with 2.2.0.
-- **Frame time** is limited by the GPU and grows by about 4.2 ms per million splats on this card, so about 4 million splats fit in 60 FPS and 8 million in 30 FPS. Rendering 33.3 million splats with the renderer's SH degree set to 0 instead of 3 saved about 12%. Real captures, with larger overlapping splats close to the camera, can render slower than this scene.
-- **Memory:** VRAM grows by about 72 bytes per splat. Process RAM includes about 0.9 GB for the player itself, plus about 145 bytes per splat.
-
 ## Requirements
 
 - Unity 6000.0 or newer. The included development project uses Unity 6000.3.9f1.
