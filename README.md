@@ -100,7 +100,7 @@ Cross-renderer sorting is enabled by default. It globally depth-orders splats fr
 
 ### Large scenes
 
-PLY, SPZ and SOG files import straight into the packed asset, so a Spark import needs little more memory than the finished asset. Approximate limits for one asset or renderer:
+PLY, SPZ and SOG files import straight into the packed asset, so a Spark import needs little more memory than the finished asset. The theoretical limits for one asset or renderer are below. They are calculated from Unity and GPU limits, not tested at these sizes, and in practice RAM and VRAM usually run out first:
 
 | Limit | Splats |
 |---|---|
