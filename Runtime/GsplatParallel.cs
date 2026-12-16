@@ -19,49 +19,107 @@ namespace Gsplat
     {
         public const int DefaultChunkSize = 16384;
 
+        // How often the calling thread reports progress while workers run a parallel range.
+        const int k_ProgressIntervalMs = 50;
+
         /// <summary>Worker count for this decode, or 1 when decoding must stay serial.</summary>
         internal static int MaxWorkers => GsplatDecodeOptions.ResolveWorkerCount();
 
         /// <summary>
-        /// Runs <paramref name="body"/>(start, end) over [0, count) in chunks. Exceptions are
-        /// rethrown unwrapped (first one wins). Progress is reported after each chunk.
+        /// Runs <paramref name="body"/>(start, end) over [0, count) in chunks, on thread-pool
+        /// workers when <paramref name="allowParallel"/> is true and parallel decoding is enabled.
+        /// Exceptions are rethrown unwrapped (first one wins).
+        /// <para>
+        /// <paramref name="progress"/> is only ever invoked on the calling thread, as in the serial
+        /// path: callers such as the asset importer pass callbacks that must run on Unity's main
+        /// thread (<c>EditorUtility.DisplayProgressBar</c>). Workers only count completed
+        /// elements; the calling thread polls that count while it waits.
+        /// </para>
         /// </summary>
         internal static void ForRange(int count, Action<int, int> body,
-            ProgressCallback progress = null, string progressLabel = null, int chunkSize = DefaultChunkSize)
+            ProgressCallback progress = null, string progressLabel = null, int chunkSize = DefaultChunkSize,
+            bool allowParallel = true)
         {
             if (count <= 0) return;
             if (chunkSize <= 0) chunkSize = DefaultChunkSize;
-            int chunks = (count + chunkSize - 1) / chunkSize;
-            int workers = MaxWorkers;
+            int chunks = (int)(((long)count + chunkSize - 1) / chunkSize);
+            int workers = allowParallel ? MaxWorkers : 1;
             if (chunks == 1 || workers <= 1)
             {
                 for (int start = 0; start < count; start += chunkSize)
                 {
-                    int end = Math.Min(count, start + chunkSize);
+                    int end = (int)Math.Min(count, (long)start + chunkSize);
                     body(start, end);
                     progress?.Invoke(progressLabel, end / (float)count);
                 }
                 return;
             }
 
-            int done = 0;
+            var options = new ParallelOptions { MaxDegreeOfParallelism = workers };
+            if (progress == null)
+            {
+                // No progress to report: the calling thread joins the loop as one of the workers.
+                try
+                {
+                    Parallel.For(0, chunks, options, chunk =>
+                    {
+                        int start = chunk * chunkSize;
+                        body(start, (int)Math.Min(count, (long)start + chunkSize));
+                    });
+                }
+                catch (AggregateException aggregate)
+                {
+                    ExceptionDispatchInfo.Capture(aggregate.Flatten().InnerExceptions[0]).Throw();
+                }
+                return;
+            }
+
+            int completed = 0;
+            int stopRequested = 0;
+            Task loop = Task.Run(() => Parallel.For(0, chunks, options, (chunk, state) =>
+            {
+                if (Volatile.Read(ref stopRequested) != 0)
+                {
+                    state.Stop();
+                    return;
+                }
+                int start = chunk * chunkSize;
+                int end = (int)Math.Min(count, (long)start + chunkSize);
+                body(start, end);
+                Interlocked.Add(ref completed, end - start);
+            }));
+
+            while (!WaitQuietly(loop, k_ProgressIntervalMs))
+            {
+                try
+                {
+                    progress(progressLabel, Volatile.Read(ref completed) / (float)count);
+                }
+                catch
+                {
+                    // Never return while workers may still be writing: stop them, wait, then
+                    // surface the callback's exception.
+                    Volatile.Write(ref stopRequested, 1);
+                    WaitQuietly(loop, Timeout.Infinite);
+                    throw;
+                }
+            }
+
+            if (loop.Exception != null)
+                ExceptionDispatchInfo.Capture(loop.Exception.Flatten().InnerExceptions[0]).Throw();
+            progress(progressLabel, 1f);
+        }
+
+        // Waits for the task without throwing; a faulted task counts as finished.
+        static bool WaitQuietly(Task task, int milliseconds)
+        {
             try
             {
-                Parallel.For(0, chunks, new ParallelOptions { MaxDegreeOfParallelism = workers }, chunk =>
-                {
-                    int start = chunk * chunkSize;
-                    int end = Math.Min(count, start + chunkSize);
-                    body(start, end);
-                    if (progress != null)
-                    {
-                        int completed = Interlocked.Add(ref done, end - start);
-                        progress(progressLabel, completed / (float)count);
-                    }
-                });
+                return task.Wait(milliseconds);
             }
-            catch (AggregateException aggregate)
+            catch (AggregateException)
             {
-                ExceptionDispatchInfo.Capture(aggregate.Flatten().InnerExceptions[0]).Throw();
+                return true;
             }
         }
 

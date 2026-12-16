@@ -49,8 +49,8 @@ namespace Gsplat.Formats
 
             // Decodes [start, end) using the caller's scratch array. The per-splat math is the
             // same whether chunks run in order on the calling thread or across workers, so the
-            // decoded output is bit-identical either way. Note: in parallel mode the progress
-            // callback runs on worker threads (see GsplatDecodeOptions).
+            // decoded output is bit-identical either way. Progress is reported by ForRange on the
+            // calling thread, never from here.
             void DecodeRange(int start, int end, Vector3[] shValues, ref Vector3 rangeMin, ref Vector3 rangeMax)
             {
                 for (int i = start; i < end; i++)
@@ -87,33 +87,25 @@ namespace Gsplat.Formats
                         transform.SH(shValues, 0, header.ShDegree);
                         sink.SetSH(i, shValues);
                     }
-
-                    if ((i & 0x3fff) == 0) progress?.Invoke("Decoding SPZ splats", i / (float)Math.Max(1, count));
                 }
             }
 
-            if (sink.SupportsParallelWrites && GsplatParallel.MaxWorkers > 1)
+            // Chunks are independent: each writes distinct splat indices and accumulates its own
+            // bounds, merged here. Min/max are exact operations, so the merged bounds are identical
+            // to a serial pass regardless of chunk order. Sinks that cannot take concurrent writes
+            // run the same chunks in order on this thread.
+            object boundsLock = new object();
+            GsplatParallel.ForRange(count, (start, end) =>
             {
-                // Chunks are independent: each writes distinct splat indices and accumulates its
-                // own bounds, merged here. Min/max are exact operations, so the merged bounds are
-                // identical to the serial accumulation regardless of chunk order.
-                object boundsLock = new object();
-                GsplatParallel.ForRange(count, (start, end) =>
+                Vector3 chunkMin = Vector3.positiveInfinity;
+                Vector3 chunkMax = Vector3.negativeInfinity;
+                DecodeRange(start, end, new Vector3[shCoefficients], ref chunkMin, ref chunkMax);
+                lock (boundsLock)
                 {
-                    Vector3 chunkMin = Vector3.positiveInfinity;
-                    Vector3 chunkMax = Vector3.negativeInfinity;
-                    DecodeRange(start, end, new Vector3[shCoefficients], ref chunkMin, ref chunkMax);
-                    lock (boundsLock)
-                    {
-                        boundsMin = Vector3.Min(boundsMin, chunkMin);
-                        boundsMax = Vector3.Max(boundsMax, chunkMax);
-                    }
-                });
-            }
-            else
-            {
-                DecodeRange(0, count, new Vector3[shCoefficients], ref boundsMin, ref boundsMax);
-            }
+                    boundsMin = Vector3.Min(boundsMin, chunkMin);
+                    boundsMax = Vector3.Max(boundsMax, chunkMax);
+                }
+            }, progress, "Decoding SPZ splats", allowParallel: sink.SupportsParallelWrites);
 
             sink.End(count > 0
                 ? new Bounds((boundsMin + boundsMax) * 0.5f, boundsMax - boundsMin)

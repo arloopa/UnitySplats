@@ -20,11 +20,10 @@ namespace Gsplat
     {
         const int k_MaxHeaderBytes = 1024 * 1024;
         const int k_CompressedChunkSize = 256;
-        // The bulk-read fast path holds an entire standard-PLY vertex payload in one float32
-        // array. Cap it where one managed array still fits (Unity's 4 GiB per-array limit, and
-        // int-range BlockCopy offsets); larger files keep the per-scalar loop, which needs no
-        // intermediate copy.
-        const int k_MaxBulkPayloadFloats = (int.MaxValue - 4) / sizeof(float);
+        // Size of one bulk-read stage for standard PLY files whose vertex properties are all
+        // float32: whole splat records are read and decoded this much at a time, so memory stays
+        // bounded for any file size. Internal and settable so tests can force many stages.
+        internal static int BulkStageBytes = 64 << 20;
         const float k_ShC0 = 0.28209479177387814f;
         const float k_Sqrt2 = 1.4142135623730951f;
 
@@ -232,67 +231,56 @@ namespace Gsplat
                 }
 
                 int propertyCount = vertex.Properties.Count;
-                long payloadFloats = (long)vertex.Count * propertyCount;
-                if (vertex.Count > 0 && AllVertexPropertiesAreFloat32(vertex) &&
-                    payloadFloats <= k_MaxBulkPayloadFloats)
+                if (vertex.Count > 0 && AllVertexPropertiesAreFloat32(vertex))
                 {
-                    // Bulk fast path: read the whole vertex payload as one block of float32s,
-                    // then decode in chunked ranges. Reading a 5.2M-splat SH 3 file one scalar
-                    // at a time costs ~29 s; the block copy takes well under a second.
-                    var payload = new float[(int)payloadFloats];
-                    const int stageBytes = 64 << 20;
-                    var stage = new byte[stageBytes];
-                    int filled = 0;
-                    while (filled < payloadFloats)
-                    {
-                        int take = (int)Math.Min(payloadFloats - filled, stageBytes / sizeof(float));
-                        input.ReadBytes(stage, take * sizeof(float));
-                        Buffer.BlockCopy(stage, 0, payload, filled * sizeof(float), take * sizeof(float));
-                        filled += take;
-                    }
-
+                    // Bulk fast path: read whole splat records one stage at a time, decode the
+                    // stage in chunked ranges (on workers when the sink allows it), then read the
+                    // next stage. Reading a 5.2M-splat SH 3 file one scalar at a time costs ~29 s;
+                    // block reads take well under a second. Memory stays at one stage buffer
+                    // whatever the file size, so streaming imports keep their small footprint.
+                    int recordBytes = propertyCount * sizeof(float);
+                    int stageSplats = Math.Max(1, BulkStageBytes / recordBytes);
+                    var stage = new byte[(long)Math.Min(stageSplats, vertex.Count) * recordBytes];
+                    bool parallel = sink.SupportsParallelWrites;
+                    // Several chunks per worker keep workers busy until the end of each stage.
+                    int chunkSize = Math.Max(1024, stageSplats / (Math.Max(1, GsplatParallel.MaxWorkers) * 4));
                     object boundsLock = new object();
-                    void DecodeChunk(int start, int end)
-                    {
-                        // Per-chunk scratch: chunks run concurrently, so nothing is shared.
-                        double[] values = new double[propertyCount];
-                        Vector3[] shCoefficients = new Vector3[shCoefficientCount];
-                        Vector3 chunkMin = Vector3.positiveInfinity;
-                        Vector3 chunkMax = Vector3.negativeInfinity;
-                        for (int splat = start; splat < end; ++splat)
-                        {
-                            int row = splat * propertyCount;
-                            for (int property = 0; property < propertyCount; ++property)
-                                values[property] = payload[row + property];
-                            DecodeSplat(splat, values, shCoefficients, ref chunkMin, ref chunkMax);
-                        }
-                        lock (boundsLock)
-                        {
-                            boundsMin = Vector3.Min(boundsMin, chunkMin);
-                            boundsMax = Vector3.Max(boundsMax, chunkMax);
-                        }
-                    }
 
-                    if (sink.SupportsParallelWrites && GsplatParallel.MaxWorkers > 1)
-                        GsplatParallel.ForRange(vertex.Count, DecodeChunk, reporter.ReportFraction, phase);
-                    else
+                    for (int first = 0; first < vertex.Count; first += stageSplats)
                     {
-                        // Serial: either parallel decode is disabled or the sink cannot take
-                        // concurrent writes. The bulk read still pays off, so decode chunk by
-                        // chunk on this thread.
-                        for (int start = 0; start < vertex.Count; start += GsplatParallel.DefaultChunkSize)
+                        int stageFirst = first;
+                        int stageCount = Math.Min(stageSplats, vertex.Count - first);
+                        input.ReadBytes(stage, stageCount * recordBytes);
+                        GsplatParallel.ForRange(stageCount, (start, end) =>
                         {
-                            int end = Math.Min(vertex.Count, start + GsplatParallel.DefaultChunkSize);
-                            DecodeChunk(start, end);
-                            reporter.ReportFraction(phase, end / (float)vertex.Count);
-                        }
+                            // Per-chunk scratch: chunks run concurrently, so nothing is shared.
+                            var values = new double[propertyCount];
+                            var shCoefficients = new Vector3[shCoefficientCount];
+                            Vector3 chunkMin = Vector3.positiveInfinity;
+                            Vector3 chunkMax = Vector3.negativeInfinity;
+                            for (int i = start; i < end; ++i)
+                            {
+                                // Same conversion as PlyBinaryReader.ReadSingle, so values are
+                                // bit-identical to the per-scalar path.
+                                ReadOnlySpan<byte> record = new ReadOnlySpan<byte>(stage, i * recordBytes, recordBytes);
+                                for (int property = 0; property < propertyCount; ++property)
+                                    values[property] = BitConverter.Int32BitsToSingle(
+                                        BinaryPrimitives.ReadInt32LittleEndian(record.Slice(property * sizeof(float))));
+                                DecodeSplat(stageFirst + i, values, shCoefficients, ref chunkMin, ref chunkMax);
+                            }
+                            lock (boundsLock)
+                            {
+                                boundsMin = Vector3.Min(boundsMin, chunkMin);
+                                boundsMax = Vector3.Max(boundsMax, chunkMax);
+                            }
+                        }, chunkSize: chunkSize, allowParallel: parallel);
+                        reporter.Report(phase, input.BytesRead);
                     }
                 }
                 else
                 {
-                    // Per-scalar fallback for files the bulk guard rejects (non-float32
-                    // properties, or a payload too large for one array). Always serial: the
-                    // shared PlyBinaryReader buffer is not safe for concurrent reads.
+                    // Per-scalar fallback for files with non-float32 vertex properties. Always
+                    // serial: the shared PlyBinaryReader buffer is not safe for concurrent reads.
                     var values = new double[propertyCount];
                     var shCoefficients = new Vector3[shCoefficientCount];
                     for (int splat = 0; splat < vertex.Count; ++splat)
@@ -1059,22 +1047,6 @@ namespace Gsplat
                     ? 1f
                     : Mathf.Clamp01((float)((double)bytesRead / m_TotalBytes));
                 if (!force && phase == m_LastPhase && value < m_LastProgress + 0.005f)
-                    return;
-                m_LastPhase = phase;
-                m_LastProgress = value;
-                m_Callback(phase, value);
-            }
-
-            /// <summary>
-            /// Reports a 0..1 fraction directly, for chunked decode loops that no longer track
-            /// consumed bytes. Throttled like <see cref="Report"/>.
-            /// </summary>
-            public void ReportFraction(string phase, float value)
-            {
-                if (m_Callback == null)
-                    return;
-                value = Mathf.Clamp01(value);
-                if (phase == m_LastPhase && value < m_LastProgress + 0.005f)
                     return;
                 m_LastPhase = phase;
                 m_LastProgress = value;

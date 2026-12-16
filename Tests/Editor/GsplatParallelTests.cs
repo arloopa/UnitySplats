@@ -4,9 +4,13 @@
 using System;
 using System.IO;
 using System.Text;
+using System.Collections.Concurrent;
+using System.Threading;
 using Gsplat.Formats;
 using NUnit.Framework;
+using UnityEditor;
 using UnityEngine;
+using Object = UnityEngine.Object;
 
 namespace Gsplat.Tests
 {
@@ -17,11 +21,15 @@ namespace Gsplat.Tests
     /// </summary>
     public class GsplatParallelTests
     {
+        static readonly int k_DefaultBulkStageBytes = PlayCanvasPlyReader.BulkStageBytes;
+
         [TearDown]
         public void RestoreOptions()
         {
             GsplatDecodeOptions.UseParallelDecode = true;
             GsplatDecodeOptions.MaxDecodeWorkers = 0;
+            PlayCanvasPlyReader.BulkStageBytes = k_DefaultBulkStageBytes;
+            EditorUtility.ClearProgressBar();
         }
 
         static float Element(int i) => (float)Math.Sin(i * 0.001) * i - (i % 977) * 0.5f;
@@ -124,7 +132,167 @@ namespace Gsplat.Tests
             Assert.That(GsplatParallel.MaxWorkers, Is.InRange(1, 16));
         }
 
+        // ------------------------------------------------------------- progress thread contract
+
+        [Test]
+        public void ForRange_ReportsProgressOnlyOnCallingThread()
+        {
+            GsplatDecodeOptions.UseParallelDecode = true;
+            GsplatDecodeOptions.MaxDecodeWorkers = 4;
+            int callingThread = Thread.CurrentThread.ManagedThreadId;
+            var progressThreads = new ConcurrentBag<int>();
+            float last = -1f;
+            int bodyCalls = 0;
+
+            // Slow chunks so the calling thread polls progress several times mid-loop.
+            GsplatParallel.ForRange(200, (start, end) =>
+            {
+                Thread.Sleep(2);
+                Interlocked.Increment(ref bodyCalls);
+            }, (info, value) =>
+            {
+                progressThreads.Add(Thread.CurrentThread.ManagedThreadId);
+                last = value;
+            }, "test", 1);
+
+            Assert.AreEqual(200, bodyCalls);
+            Assert.That(progressThreads, Is.Not.Empty);
+            Assert.That(progressThreads, Is.All.EqualTo(callingThread));
+            Assert.AreEqual(1f, last);
+        }
+
+        [Test]
+        public void ForRange_ProgressFailureStopsWorkersBeforeThrowing()
+        {
+            GsplatDecodeOptions.UseParallelDecode = true;
+            GsplatDecodeOptions.MaxDecodeWorkers = 4;
+            int bodyCalls = 0;
+
+            var ex = Assert.Throws<InvalidOperationException>(() =>
+                GsplatParallel.ForRange(400, (start, end) =>
+                {
+                    Thread.Sleep(5);
+                    Interlocked.Increment(ref bodyCalls);
+                }, (info, value) => throw new InvalidOperationException("progress failed"), "test", 1));
+            Assert.AreEqual("progress failed", ex.Message);
+
+            // ForRange waited for its workers: nothing may still be running once it has thrown.
+            int afterThrow = Volatile.Read(ref bodyCalls);
+            Thread.Sleep(100);
+            Assert.AreEqual(afterThrow, Volatile.Read(ref bodyCalls));
+            Assert.Less(afterThrow, 400, "the loop should stop early once progress fails");
+        }
+
+        [TestCase(GsplatFileFormat.Ply, CompressionMode.Spark)]
+        [TestCase(GsplatFileFormat.Ply, CompressionMode.Uncompressed)]
+        [TestCase(GsplatFileFormat.Spz, CompressionMode.Spark)]
+        [TestCase(GsplatFileFormat.Spz, CompressionMode.Uncompressed)]
+        public void RuntimeLoadReportsProgressOnlyOnCallingThread(GsplatFileFormat format, CompressionMode compression)
+        {
+            GsplatDecodeOptions.UseParallelDecode = true;
+            GsplatDecodeOptions.MaxDecodeWorkers = 4;
+            byte[] bytes = format == GsplatFileFormat.Ply
+                ? GsplatLargeSceneTests.SyntheticPlyStream.ToBytes(100_000, 3)
+                : GsplatLargeSceneTests.Spz(100_000, 3, 5);
+            int callingThread = Thread.CurrentThread.ManagedThreadId;
+            int calls = 0, offThread = 0;
+
+            GsplatAsset asset = GsplatRuntimeLoader.Load(bytes, format, compression, SourceCoordinates.Unspecified,
+                (info, value) =>
+                {
+                    Interlocked.Increment(ref calls);
+                    if (Thread.CurrentThread.ManagedThreadId != callingThread)
+                        Interlocked.Increment(ref offThread);
+                });
+            try
+            {
+                Assert.AreEqual(100_000u, asset.SplatCount);
+                Assert.Greater(calls, 0);
+                Assert.AreEqual(0, offThread, "progress must run on the thread that called the loader");
+            }
+            finally
+            {
+                Object.DestroyImmediate(asset);
+            }
+        }
+
+        [Test]
+        public void SparkLoadFromDecodedReportsProgressOnlyOnCallingThread()
+        {
+            GsplatDecodeOptions.UseParallelDecode = true;
+            GsplatDecodeOptions.MaxDecodeWorkers = 4;
+            GsplatDecodedData data = PlayCanvasPlyReader.Read(GsplatLargeSceneTests.SyntheticPlyStream.ToBytes(100_000, 3));
+            int callingThread = Thread.CurrentThread.ManagedThreadId;
+            int calls = 0, offThread = 0;
+
+            var asset = ScriptableObject.CreateInstance<GsplatAssetSpark>();
+            try
+            {
+                asset.LoadFromDecoded(data, (info, value) =>
+                {
+                    Interlocked.Increment(ref calls);
+                    if (Thread.CurrentThread.ManagedThreadId != callingThread)
+                        Interlocked.Increment(ref offThread);
+                });
+                Assert.AreEqual(100_000u, asset.SplatCount);
+                Assert.Greater(calls, 0);
+                Assert.AreEqual(0, offThread);
+            }
+            finally
+            {
+                Object.DestroyImmediate(asset);
+            }
+        }
+
+        /// <summary>
+        /// The asset importer reports progress with EditorUtility.DisplayProgressBar, which throws
+        /// off the main thread. Parallel decoding must keep working with such a callback.
+        /// </summary>
+        [TestCase(GsplatFileFormat.Ply)]
+        [TestCase(GsplatFileFormat.Spz)]
+        public void ParallelDecodeWorksWithEditorProgressBar(GsplatFileFormat format)
+        {
+            GsplatDecodeOptions.UseParallelDecode = true;
+            GsplatDecodeOptions.MaxDecodeWorkers = 4;
+            byte[] bytes = format == GsplatFileFormat.Ply
+                ? GsplatLargeSceneTests.SyntheticPlyStream.ToBytes(100_000, 3)
+                : GsplatLargeSceneTests.Spz(100_000, 3, 9);
+
+            GsplatAsset asset = GsplatRuntimeLoader.Load(bytes, format, CompressionMode.Spark, SourceCoordinates.Unspecified,
+                (info, value) => EditorUtility.DisplayProgressBar("Gsplat parallel test", info, value));
+            try
+            {
+                Assert.AreEqual(100_000u, asset.SplatCount);
+            }
+            finally
+            {
+                Object.DestroyImmediate(asset);
+            }
+        }
+
         // ---------------------------------------------------------- format decode bit-exactness
+
+        [Test]
+        public void StandardPlyMultiStageBulkDecodeIsBitExact()
+        {
+            // 20,003 SH 3 splats with a 64 KiB stage: about 80 stages, the last one partial.
+            const int count = 20_003;
+            byte[] ply = GsplatLargeSceneTests.SyntheticPlyStream.ToBytes(count, 3);
+            GsplatDecodedData scalar = PlayCanvasPlyReader.Read(PaddedStandardPly(count, 3));
+
+            PlayCanvasPlyReader.BulkStageBytes = 64 * 1024;
+            GsplatDecodeOptions.UseParallelDecode = false;
+            GsplatDecodedData serialStaged = PlayCanvasPlyReader.Read(ply);
+            GsplatDecodeOptions.UseParallelDecode = true;
+            GsplatDecodeOptions.MaxDecodeWorkers = 4;
+            GsplatDecodedData parallelStaged = PlayCanvasPlyReader.Read(ply);
+            PlayCanvasPlyReader.BulkStageBytes = 1; // one splat per stage
+            GsplatDecodedData oneSplatStages = PlayCanvasPlyReader.Read(ply);
+
+            AssertBitExact(scalar, serialStaged);
+            AssertBitExact(scalar, parallelStaged);
+            AssertBitExact(scalar, oneSplatStages);
+        }
 
         [Test]
         public void StandardPlySerialAndParallelDecodeAreBitExact()
