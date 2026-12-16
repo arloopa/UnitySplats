@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Opt-out CPU-parallel SOG decoding. WebP images now decode concurrently and the per-splat loop runs in contiguous chunks across thread-pool workers, so large SOG files load several times faster. Spark's `LoadFromDecoded` packing loop (buffered APIs, GLB, editor import) is chunk-parallel as well. Decoded output is bit-identical to the serial path; `GsplatDecodeOptions.UseParallelDecode` (default true) and `GsplatDecodeOptions.MaxDecodeWorkers` control it, and WebGL players always decode serially.
+- CPU-parallel PLY and SPZ decoding, and parallel `GsplatDecodedData.Validate`. Standard PLY files whose vertex properties are all 32-bit floats bulk-read the vertex payload into one array — well under a second for a 5.2M-splat file, replacing a ~29 s per-scalar read loop — and decode it in chunked parallel ranges; SPZ per-splat decoding runs on workers as well; `Validate` checks every splat and SH coefficient in chunked ranges. All bit-identical to the serial path. PLY files outside the bulk-read guard (non-float32 properties, or a payload too large for one managed array) keep the original per-scalar loop, and the options above still force every path serial.
 
 ## [2.2.0] - 2026-12-07
 
