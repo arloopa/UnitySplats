@@ -20,6 +20,10 @@ namespace Gsplat
     {
         const int k_MaxHeaderBytes = 1024 * 1024;
         const int k_CompressedChunkSize = 256;
+        // Size of one bulk-read stage for standard PLY files whose vertex properties are all
+        // float32: whole splat records are read and decoded this much at a time, so memory stays
+        // bounded for any file size. Internal and settable so tests can force many stages.
+        internal static int BulkStageBytes = 64 << 20;
         const float k_ShC0 = 0.28209479177387814f;
         const float k_Sqrt2 = 1.4142135623730951f;
 
@@ -159,14 +163,60 @@ namespace Gsplat
             int rot2Index = propertyIndexes["rot_2"];
             int rot3Index = propertyIndexes["rot_3"];
             int shCoefficientCount = GsplatUtils.SHBandsToCoefficientCount(shBands);
-            var shCoefficients = new Vector3[shCoefficientCount];
             // Built once: error-message names would otherwise allocate a string per SH value.
             var shNames = new string[shCoefficientCount * 3];
             for (int i = 0; i < shNames.Length; ++i)
                 shNames[i] = $"f_rest_{i}";
-            double[] values = new double[vertex.Properties.Count];
-            Bounds bounds = new Bounds(Vector3.zero, Vector3.zero);
-            bool hasBounds = false;
+            Vector3 boundsMin = Vector3.positiveInfinity;
+            Vector3 boundsMax = Vector3.negativeInfinity;
+
+            // Decodes one splat from its raw property values. The scratch arrays belong to the
+            // caller, so chunked ranges never share mutable state. Bounds accumulate as an exact
+            // min/max, matching the SPZ reader; merging per-chunk ranges keeps the result
+            // identical to a serial pass regardless of chunk order.
+            void DecodeSplat(int splat, double[] values, Vector3[] shCoefficients,
+                ref Vector3 rangeMin, ref Vector3 rangeMax)
+            {
+                Vector3 position = new Vector3(
+                    ToFiniteFloat(values[xIndex], "x", splat) * transform.PositionX,
+                    ToFiniteFloat(values[yIndex], "y", splat) * transform.PositionY,
+                    ToFiniteFloat(values[zIndex], "z", splat) * transform.PositionZ);
+                rangeMin = Vector3.Min(rangeMin, position);
+                rangeMax = Vector3.Max(rangeMax, position);
+
+                float dc0 = ToFiniteFloat(values[dc0Index], "f_dc_0", splat);
+                float dc1 = ToFiniteFloat(values[dc1Index], "f_dc_1", splat);
+                float dc2 = ToFiniteFloat(values[dc2Index], "f_dc_2", splat);
+                double opacity = RequireFinite(values[opacityIndex], "opacity", splat);
+                var color = new Vector4(dc0, dc1, dc2, ActivateOpacity(opacity));
+
+                var scale = new Vector3(
+                    ExpScale(values[scale0Index], "scale_0", splat),
+                    ExpScale(values[scale1Index], "scale_1", splat),
+                    ExpScale(values[scale2Index], "scale_2", splat));
+
+                Vector4 rotation = NormalizeRotation(
+                    values[rot0Index],
+                    values[rot1Index] * transform.RotationX,
+                    values[rot2Index] * transform.RotationY,
+                    values[rot3Index] * transform.RotationZ,
+                    splat);
+                sink.SetSplat(splat, position, scale, rotation, color);
+
+                for (int coefficient = 0; coefficient < shCoefficientCount; ++coefficient)
+                {
+                    float sign = transform.ShSigns[coefficient];
+                    float r = ToFiniteFloat(values[shPropertyIndexes[coefficient]],
+                        shNames[coefficient], splat);
+                    float g = ToFiniteFloat(values[shPropertyIndexes[shCoefficientCount + coefficient]],
+                        shNames[shCoefficientCount + coefficient], splat);
+                    float b = ToFiniteFloat(values[shPropertyIndexes[2 * shCoefficientCount + coefficient]],
+                        shNames[2 * shCoefficientCount + coefficient], splat);
+                    shCoefficients[coefficient] = new Vector3(r * sign, g * sign, b * sign);
+                }
+                if (shCoefficientCount > 0)
+                    sink.SetSH(splat, shCoefficients);
+            }
 
             for (int elementIndex = 0; elementIndex < header.Elements.Count; ++elementIndex)
             {
@@ -180,58 +230,75 @@ namespace Gsplat
                     continue;
                 }
 
-                for (int splat = 0; splat < vertex.Count; ++splat)
+                int propertyCount = vertex.Properties.Count;
+                if (vertex.Count > 0 && AllVertexPropertiesAreFloat32(vertex))
                 {
-                    for (int property = 0; property < vertex.Properties.Count; ++property)
-                        values[property] = input.ReadScalar(vertex.Properties[property].Type);
+                    // Bulk fast path: read whole splat records one stage at a time, decode the
+                    // stage in chunked ranges (on workers when the sink allows it), then read the
+                    // next stage. Reading a 5.2M-splat SH 3 file one scalar at a time costs ~29 s;
+                    // block reads take well under a second. Memory stays at one stage buffer
+                    // whatever the file size, so streaming imports keep their small footprint.
+                    int recordBytes = propertyCount * sizeof(float);
+                    int stageSplats = Math.Max(1, BulkStageBytes / recordBytes);
+                    var stage = new byte[(long)Math.Min(stageSplats, vertex.Count) * recordBytes];
+                    bool parallel = sink.SupportsParallelWrites;
+                    // Several chunks per worker keep workers busy until the end of each stage.
+                    int chunkSize = Math.Max(1024, stageSplats / (Math.Max(1, GsplatParallel.MaxWorkers) * 4));
+                    object boundsLock = new object();
 
-                    Vector3 position = new Vector3(
-                        ToFiniteFloat(values[xIndex], "x", splat) * transform.PositionX,
-                        ToFiniteFloat(values[yIndex], "y", splat) * transform.PositionY,
-                        ToFiniteFloat(values[zIndex], "z", splat) * transform.PositionZ);
-                    Encapsulate(ref bounds, ref hasBounds, position);
-
-                    float dc0 = ToFiniteFloat(values[dc0Index], "f_dc_0", splat);
-                    float dc1 = ToFiniteFloat(values[dc1Index], "f_dc_1", splat);
-                    float dc2 = ToFiniteFloat(values[dc2Index], "f_dc_2", splat);
-                    double opacity = RequireFinite(values[opacityIndex], "opacity", splat);
-                    var color = new Vector4(dc0, dc1, dc2, ActivateOpacity(opacity));
-
-                    var scale = new Vector3(
-                        ExpScale(values[scale0Index], "scale_0", splat),
-                        ExpScale(values[scale1Index], "scale_1", splat),
-                        ExpScale(values[scale2Index], "scale_2", splat));
-
-                    Vector4 rotation = NormalizeRotation(
-                        values[rot0Index],
-                        values[rot1Index] * transform.RotationX,
-                        values[rot2Index] * transform.RotationY,
-                        values[rot3Index] * transform.RotationZ,
-                        splat);
-                    sink.SetSplat(splat, position, scale, rotation, color);
-
-                    for (int coefficient = 0; coefficient < shCoefficientCount; ++coefficient)
+                    for (int first = 0; first < vertex.Count; first += stageSplats)
                     {
-                        float sign = transform.ShSigns[coefficient];
-                        float r = ToFiniteFloat(values[shPropertyIndexes[coefficient]],
-                            shNames[coefficient], splat);
-                        float g = ToFiniteFloat(values[shPropertyIndexes[shCoefficientCount + coefficient]],
-                            shNames[shCoefficientCount + coefficient], splat);
-                        float b = ToFiniteFloat(values[shPropertyIndexes[2 * shCoefficientCount + coefficient]],
-                            shNames[2 * shCoefficientCount + coefficient], splat);
-                        shCoefficients[coefficient] = new Vector3(r * sign, g * sign, b * sign);
-                    }
-                    if (shCoefficientCount > 0)
-                        sink.SetSH(splat, shCoefficients);
-
-                    if ((splat & 1023) == 1023)
+                        int stageFirst = first;
+                        int stageCount = Math.Min(stageSplats, vertex.Count - first);
+                        input.ReadBytes(stage, stageCount * recordBytes);
+                        GsplatParallel.ForRange(stageCount, (start, end) =>
+                        {
+                            // Per-chunk scratch: chunks run concurrently, so nothing is shared.
+                            var values = new double[propertyCount];
+                            var shCoefficients = new Vector3[shCoefficientCount];
+                            Vector3 chunkMin = Vector3.positiveInfinity;
+                            Vector3 chunkMax = Vector3.negativeInfinity;
+                            for (int i = start; i < end; ++i)
+                            {
+                                // Same conversion as PlyBinaryReader.ReadSingle, so values are
+                                // bit-identical to the per-scalar path.
+                                ReadOnlySpan<byte> record = new ReadOnlySpan<byte>(stage, i * recordBytes, recordBytes);
+                                for (int property = 0; property < propertyCount; ++property)
+                                    values[property] = BitConverter.Int32BitsToSingle(
+                                        BinaryPrimitives.ReadInt32LittleEndian(record.Slice(property * sizeof(float))));
+                                DecodeSplat(stageFirst + i, values, shCoefficients, ref chunkMin, ref chunkMax);
+                            }
+                            lock (boundsLock)
+                            {
+                                boundsMin = Vector3.Min(boundsMin, chunkMin);
+                                boundsMax = Vector3.Max(boundsMax, chunkMax);
+                            }
+                        }, chunkSize: chunkSize, allowParallel: parallel);
                         reporter.Report(phase, input.BytesRead);
+                    }
+                }
+                else
+                {
+                    // Per-scalar fallback for files with non-float32 vertex properties. Always
+                    // serial: the shared PlyBinaryReader buffer is not safe for concurrent reads.
+                    var values = new double[propertyCount];
+                    var shCoefficients = new Vector3[shCoefficientCount];
+                    for (int splat = 0; splat < vertex.Count; ++splat)
+                    {
+                        for (int property = 0; property < propertyCount; ++property)
+                            values[property] = input.ReadScalar(vertex.Properties[property].Type);
+                        DecodeSplat(splat, values, shCoefficients, ref boundsMin, ref boundsMax);
+                        if ((splat & 1023) == 1023)
+                            reporter.Report(phase, input.BytesRead);
+                    }
                 }
 
                 reporter.Report(phase, input.BytesRead);
             }
 
-            sink.End(hasBounds ? bounds : new Bounds(Vector3.zero, Vector3.zero));
+            sink.End(vertex.Count > 0
+                ? new Bounds((boundsMin + boundsMax) * 0.5f, boundsMax - boundsMin)
+                : new Bounds(Vector3.zero, Vector3.zero));
         }
 
         static void ReadCompressed(
@@ -725,6 +792,19 @@ namespace Gsplat
             }
         }
 
+        // The bulk-read fast path requires every vertex property to be a 32-bit float: the
+        // payload is then one contiguous block of float32 values. Anything else keeps the
+        // per-scalar loop.
+        static bool AllVertexPropertiesAreFloat32(PlyElement vertex)
+        {
+            for (int i = 0; i < vertex.Properties.Count; ++i)
+            {
+                if (vertex.Properties[i].Type != PlyScalarType.Float32)
+                    return false;
+            }
+            return true;
+        }
+
         static float ActivateOpacity(double value)
         {
             if (value >= 0.0)
@@ -980,6 +1060,7 @@ namespace Gsplat
         {
             const int k_BufferBytes = 1 << 20;
             const string k_TruncatedScalar = "PLY payload ended in the middle of a scalar value.";
+            const string k_TruncatedPayload = "PLY payload ended before all of the declared vertex data was read.";
 
             readonly Stream m_Stream;
             readonly byte[] m_Buffer = new byte[k_BufferBytes];
@@ -1019,6 +1100,25 @@ namespace Gsplat
 
             public float ReadSingle() =>
                 BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(Take(4)));
+
+            /// <summary>
+            /// Reads <paramref name="count"/> bytes into <paramref name="destination"/>, with the
+            /// same payload accounting as <see cref="Take"/>. Backs the bulk PLY fast path.
+            /// </summary>
+            public void ReadBytes(byte[] destination, int count)
+            {
+                int filled = 0;
+                while (filled < count)
+                {
+                    if (m_Position == m_Length)
+                        Refill(1, k_TruncatedPayload);
+                    int take = Math.Min(count - filled, m_Length - m_Position);
+                    Buffer.BlockCopy(m_Buffer, m_Position, destination, filled, take);
+                    m_Position += take;
+                    BytesRead += take;
+                    filled += take;
+                }
+            }
 
             public void SkipExactly(
                 long byteCount,

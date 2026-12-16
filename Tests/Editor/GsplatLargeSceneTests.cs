@@ -434,8 +434,8 @@ namespace Gsplat.Tests
             return output.ToArray();
         }
 
-        /// <summary>A gzip-wrapped SPZ v2 file with random attribute bytes.</summary>
-        static byte[] Spz(int count, int shDegree, int seed)
+        /// <summary>A gzip-wrapped SPZ v2 file with random attribute bytes. Shared with GsplatParallelTests.</summary>
+        internal static byte[] Spz(int count, int shDegree, int seed)
         {
             int shBytes = ((shDegree + 1) * (shDegree + 1) - 1) * 3;
             var random = new System.Random(seed);
@@ -472,8 +472,9 @@ namespace Gsplat.Tests
         /// <summary>
         /// A seekable, read-only standard binary PLY whose splats are generated on demand, so tests
         /// can import tens of millions of splats without a multi-gigabyte file or byte array.
+        /// Shared with GsplatParallelTests.
         /// </summary>
-        sealed class SyntheticPlyStream : Stream
+        internal sealed class SyntheticPlyStream : Stream
         {
             static readonly string[] k_Leading = { "x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2" };
             static readonly string[] k_Trailing =

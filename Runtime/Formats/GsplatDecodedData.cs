@@ -78,11 +78,21 @@ namespace Gsplat
             }
             ValidateLength(SHs, expectedShCount, nameof(SHs));
 
-            for (int i = 0; i < Count; ++i)
-                ValidateSplat(i, Positions[i], Scales[i], Rotations[i], Colors[i]);
+            // Chunked ranges check every element exactly once with the same pure predicate, so
+            // valid data produces the same result as the serial loop. On invalid data the
+            // reported element may differ (the first failing chunk wins instead of the lowest
+            // failing index).
+            GsplatParallel.ForRange(Count, (start, end) =>
+            {
+                for (int i = start; i < end; ++i)
+                    ValidateSplat(i, Positions[i], Scales[i], Rotations[i], Colors[i]);
+            });
 
-            for (int i = 0; i < SHs.Length; ++i)
-                ValidateSHCoefficient(i, SHs[i]);
+            GsplatParallel.ForRange(SHs.Length, (start, end) =>
+            {
+                for (int i = start; i < end; ++i)
+                    ValidateSHCoefficient(i, SHs[i]);
+            });
 
             ValidateBounds(Bounds);
         }

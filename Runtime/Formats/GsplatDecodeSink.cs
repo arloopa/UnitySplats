@@ -14,6 +14,13 @@ namespace Gsplat
     /// </summary>
     internal interface IGsplatDecodeSink
     {
+        /// <summary>
+        /// True when <see cref="SetSplat"/> and <see cref="SetSH"/> tolerate concurrent calls for
+        /// distinct indices, so a reader may decode splat ranges on several workers. Sinks that
+        /// share mutable scratch between splats must leave this false.
+        /// </summary>
+        bool SupportsParallelWrites { get; }
+
         /// <summary>Called once, before any splat, with the file's splat count and SH layout.</summary>
         void Begin(int count, byte shBands, bool antialiased);
 
@@ -38,6 +45,8 @@ namespace Gsplat
     internal sealed class GsplatDecodedDataSink : IGsplatDecodeSink
     {
         int m_coefficientCount;
+
+        public bool SupportsParallelWrites => true;
 
         public GsplatDecodedData Result { get; private set; }
 
@@ -70,6 +79,8 @@ namespace Gsplat
         readonly GsplatAsset m_asset;
         readonly ProgressCallback m_progress;
         readonly GsplatDecodedDataSink m_buffer = new();
+
+        public bool SupportsParallelWrites => m_buffer.SupportsParallelWrites;
 
         public GsplatBufferedDecodeSink(GsplatAsset asset, ProgressCallback progress)
         {

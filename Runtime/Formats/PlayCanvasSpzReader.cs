@@ -40,7 +40,6 @@ namespace Gsplat.Formats
             int count = checked((int)header.NumPoints);
             int shCoefficients = SpzLoader.ShDim(header.ShDegree);
             sink.Begin(count, header.ShDegree, (header.Flags & 1) != 0);
-            var shValues = new Vector3[shCoefficients];
 
             bool float16Positions = header.Version == 1;
             bool smallestThreeRotation = header.Version >= 3;
@@ -48,43 +47,65 @@ namespace Gsplat.Formats
             Vector3 boundsMin = Vector3.positiveInfinity;
             Vector3 boundsMax = Vector3.negativeInfinity;
 
-            for (int i = 0; i < count; i++)
+            // Decodes [start, end) using the caller's scratch array. The per-splat math is the
+            // same whether chunks run in order on the calling thread or across workers, so the
+            // decoded output is bit-identical either way. Progress is reported by ForRange on the
+            // calling thread, never from here.
+            void DecodeRange(int start, int end, Vector3[] shValues, ref Vector3 rangeMin, ref Vector3 rangeMax)
             {
-                Vector3 rawPosition = float16Positions
-                    ? SpzLoader.DecodePositionFloat16(source.Positions, i)
-                    : SpzLoader.DecodePosition(source.Positions, i, header.FractionalBits);
-                Vector3 position = transform.Position(rawPosition);
-                boundsMin = Vector3.Min(boundsMin, position);
-                boundsMax = Vector3.Max(boundsMax, position);
-
-                Vector3 logScale = SpzLoader.DecodeScaleLog(source.Scales, i);
-                var scale = new Vector3(Mathf.Exp(logScale.x), Mathf.Exp(logScale.y), Mathf.Exp(logScale.z));
-
-                Quaternion rotation = SpzLoader.DecodeRotation(source.Rotations, i, smallestThreeRotation);
-                rotation = transform.Rotation(rotation);
-                Vector4 rotationWxyz = new Vector4(
-                    rotation.w, rotation.x, rotation.y, rotation.z).normalized;
-
-                Vector3 dc = SpzLoader.DecodeColor(source.Colors, i);
-                var color = new Vector4(dc.x, dc.y, dc.z, SpzLoader.DecodeAlphaLinear(source.Alphas, i));
-                sink.SetSplat(i, position, scale, rotationWxyz, color);
-
-                if (shCoefficients > 0)
+                for (int i = start; i < end; i++)
                 {
-                    for (int coefficient = 0; coefficient < shCoefficients; coefficient++)
-                    {
-                        int offset = (i * shCoefficients + coefficient) * 3;
-                        shValues[coefficient] = new Vector3(
-                            SpzLoader.UnquantizeSH(source.SH, offset),
-                            SpzLoader.UnquantizeSH(source.SH, offset + 1),
-                            SpzLoader.UnquantizeSH(source.SH, offset + 2));
-                    }
-                    transform.SH(shValues, 0, header.ShDegree);
-                    sink.SetSH(i, shValues);
-                }
+                    Vector3 rawPosition = float16Positions
+                        ? SpzLoader.DecodePositionFloat16(source.Positions, i)
+                        : SpzLoader.DecodePosition(source.Positions, i, header.FractionalBits);
+                    Vector3 position = transform.Position(rawPosition);
+                    rangeMin = Vector3.Min(rangeMin, position);
+                    rangeMax = Vector3.Max(rangeMax, position);
 
-                if ((i & 0x3fff) == 0) progress?.Invoke("Decoding SPZ splats", i / (float)Math.Max(1, count));
+                    Vector3 logScale = SpzLoader.DecodeScaleLog(source.Scales, i);
+                    var scale = new Vector3(Mathf.Exp(logScale.x), Mathf.Exp(logScale.y), Mathf.Exp(logScale.z));
+
+                    Quaternion rotation = SpzLoader.DecodeRotation(source.Rotations, i, smallestThreeRotation);
+                    rotation = transform.Rotation(rotation);
+                    Vector4 rotationWxyz = new Vector4(
+                        rotation.w, rotation.x, rotation.y, rotation.z).normalized;
+
+                    Vector3 dc = SpzLoader.DecodeColor(source.Colors, i);
+                    var color = new Vector4(dc.x, dc.y, dc.z, SpzLoader.DecodeAlphaLinear(source.Alphas, i));
+                    sink.SetSplat(i, position, scale, rotationWxyz, color);
+
+                    if (shCoefficients > 0)
+                    {
+                        for (int coefficient = 0; coefficient < shCoefficients; coefficient++)
+                        {
+                            int offset = (i * shCoefficients + coefficient) * 3;
+                            shValues[coefficient] = new Vector3(
+                                SpzLoader.UnquantizeSH(source.SH, offset),
+                                SpzLoader.UnquantizeSH(source.SH, offset + 1),
+                                SpzLoader.UnquantizeSH(source.SH, offset + 2));
+                        }
+                        transform.SH(shValues, 0, header.ShDegree);
+                        sink.SetSH(i, shValues);
+                    }
+                }
             }
+
+            // Chunks are independent: each writes distinct splat indices and accumulates its own
+            // bounds, merged here. Min/max are exact operations, so the merged bounds are identical
+            // to a serial pass regardless of chunk order. Sinks that cannot take concurrent writes
+            // run the same chunks in order on this thread.
+            object boundsLock = new object();
+            GsplatParallel.ForRange(count, (start, end) =>
+            {
+                Vector3 chunkMin = Vector3.positiveInfinity;
+                Vector3 chunkMax = Vector3.negativeInfinity;
+                DecodeRange(start, end, new Vector3[shCoefficients], ref chunkMin, ref chunkMax);
+                lock (boundsLock)
+                {
+                    boundsMin = Vector3.Min(boundsMin, chunkMin);
+                    boundsMax = Vector3.Max(boundsMax, chunkMax);
+                }
+            }, progress, "Decoding SPZ splats", allowParallel: sink.SupportsParallelWrites);
 
             sink.End(count > 0
                 ? new Bounds((boundsMin + boundsMax) * 0.5f, boundsMax - boundsMin)

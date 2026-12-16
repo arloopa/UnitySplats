@@ -76,7 +76,11 @@ namespace Gsplat.Formats
             return sink.Result;
         }
 
-        /// <summary>Decodes unpacked SOG data into <paramref name="sink"/>, one splat at a time.</summary>
+        /// <summary>
+        /// Decodes unpacked SOG data into <paramref name="sink"/>. Splats are decoded in
+        /// contiguous chunks, serially or across thread-pool workers depending on
+        /// <see cref="GsplatDecodeOptions"/>; the output is bit-identical either way.
+        /// </summary>
         internal static void ReadUnpacked(string metadata, Func<string, byte[]> resolveFile,
             SourceCoordinates sourceCoordinates, ProgressCallback progress, IGsplatDecodeSink sink)
         {
@@ -104,11 +108,19 @@ namespace Gsplat.Formats
             float[] meansMax = meansMeta.FloatArray("maxs", 3);
 
             progress?.Invoke("Decoding SOG images", 0f);
-            DecodedImage meansLow = DecodeImage(resolveFile, FileAt(meansMeta, 0, "means"));
-            DecodedImage meansHigh = DecodeImage(resolveFile, FileAt(meansMeta, 1, "means"));
-            DecodedImage scales = DecodeImage(resolveFile, FileAt(scalesMeta, 0, "scales"));
-            DecodedImage quats = DecodeImage(resolveFile, FileAt(quatsMeta, 0, "quats"));
-            DecodedImage sh0 = DecodeImage(resolveFile, FileAt(sh0Meta, 0, "sh0"));
+            DecodedImage[] baseImages = DecodeImages(resolveFile, new[]
+            {
+                FileAt(meansMeta, 0, "means"),
+                FileAt(meansMeta, 1, "means"),
+                FileAt(scalesMeta, 0, "scales"),
+                FileAt(quatsMeta, 0, "quats"),
+                FileAt(sh0Meta, 0, "sh0"),
+            });
+            DecodedImage meansLow = baseImages[0];
+            DecodedImage meansHigh = baseImages[1];
+            DecodedImage scales = baseImages[2];
+            DecodedImage quats = baseImages[3];
+            DecodedImage sh0 = baseImages[4];
             ValidateDimensions(meansLow, meansHigh, scales, quats, sh0);
             if (count > meansLow.Width * meansLow.Height)
                 throw new FormatException($"SOG count {count} exceeds image capacity {meansLow.Width * meansLow.Height}.");
@@ -129,8 +141,13 @@ namespace Gsplat.Formats
             if (shNMeta != null && shNMeta.TryGetValue("files", out object filesValue) &&
                 filesValue is List<object> shFiles && shFiles.Count >= 2)
             {
-                shCentroids = DecodeImage(resolveFile, JsonValues.String(shFiles[0], "shN.files[0]"));
-                shLabels = DecodeImage(resolveFile, JsonValues.String(shFiles[1], "shN.files[1]"));
+                DecodedImage[] shImages = DecodeImages(resolveFile, new[]
+                {
+                    JsonValues.String(shFiles[0], "shN.files[0]"),
+                    JsonValues.String(shFiles[1], "shN.files[1]"),
+                });
+                shCentroids = shImages[0];
+                shLabels = shImages[1];
                 if (shLabels.Width != meansLow.Width || shLabels.Height != meansLow.Height)
                     throw new FormatException("SOG SH label image dimensions do not match the splat images.");
                 shBands = shCentroids.Width switch { 192 => 1, 512 => 2, 960 => 3, _ => 0 };
@@ -148,7 +165,6 @@ namespace Gsplat.Formats
             bool flipRows = DetermineVerticalFlip(quats, count);
             bool antialiased = root.OptionalBool("antialias", false);
             sink.Begin(count, (byte)shBands, antialiased);
-            var shValues = new Vector3[shCoefficients];
             var (px, py, pz) = GsplatUtils.AxisSigns(sourceCoordinates);
             float qxSign = py * pz;
             float qySign = px * pz;
@@ -156,59 +172,81 @@ namespace Gsplat.Formats
             Vector3 boundsMin = Vector3.positiveInfinity;
             Vector3 boundsMax = Vector3.negativeInfinity;
 
-            for (int i = 0; i < count; i++)
+            // Decodes [start, end) using the caller's scratch array. The per-splat math is the
+            // same whether chunks run in order on the calling thread or across workers, so the
+            // decoded output is bit-identical either way. Progress is reported by ForRange on the
+            // calling thread, never from here.
+            void DecodeRange(int start, int end, Vector3[] shValues, ref Vector3 rangeMin, ref Vector3 rangeMax)
             {
-                int x = i % meansLow.Width;
-                int y = i / meansLow.Width;
-                Rgba32 low = meansLow.Pixel(x, y, flipRows);
-                Rgba32 high = meansHigh.Pixel(x, y, flipRows);
-                Rgba32 scalePixel = scales.Pixel(x, y, flipRows);
-                Rgba32 quatPixel = quats.Pixel(x, y, flipRows);
-                Rgba32 colorPixel = sh0.Pixel(x, y, flipRows);
-
-                float nx = Mathf.Lerp(meansMin[0], meansMax[0], ((high.R << 8) | low.R) / 65535f);
-                float ny = Mathf.Lerp(meansMin[1], meansMax[1], ((high.G << 8) | low.G) / 65535f);
-                float nz = Mathf.Lerp(meansMin[2], meansMax[2], ((high.B << 8) | low.B) / 65535f);
-                Vector3 position = new(px * Unlog(nx), py * Unlog(ny), pz * Unlog(nz));
-                boundsMin = Vector3.Min(boundsMin, position);
-                boundsMax = Vector3.Max(boundsMax, position);
-
-                float sx = version == 2 ? scaleCodebook[scalePixel.R] : Mathf.Lerp(scaleMin[0], scaleMax[0], scalePixel.R / 255f);
-                float sy = version == 2 ? scaleCodebook[scalePixel.G] : Mathf.Lerp(scaleMin[1], scaleMax[1], scalePixel.G / 255f);
-                float sz = version == 2 ? scaleCodebook[scalePixel.B] : Mathf.Lerp(scaleMin[2], scaleMax[2], scalePixel.B / 255f);
-                var scale = new Vector3(Mathf.Exp(sx), Mathf.Exp(sy), Mathf.Exp(sz));
-
-                Quaternion q = DecodeQuaternion(quatPixel);
-                var qWxyz = new Vector4(q.w, qxSign * q.x, qySign * q.y, qzSign * q.z).normalized;
-
-                float dcR = version == 2 ? sh0Codebook[colorPixel.R] : Mathf.Lerp(sh0Min[0], sh0Max[0], colorPixel.R / 255f);
-                float dcG = version == 2 ? sh0Codebook[colorPixel.G] : Mathf.Lerp(sh0Min[1], sh0Max[1], colorPixel.G / 255f);
-                float dcB = version == 2 ? sh0Codebook[colorPixel.B] : Mathf.Lerp(sh0Min[2], sh0Max[2], colorPixel.B / 255f);
-                float alpha = version == 2 ? colorPixel.A / 255f : Sigmoid(Mathf.Lerp(sh0Min[3], sh0Max[3], colorPixel.A / 255f));
-                sink.SetSplat(i, position, scale, qWxyz, new Vector4(dcR, dcG, dcB, alpha));
-
-                if (shBands > 0)
+                for (int i = start; i < end; i++)
                 {
-                    Rgba32 labelPixel = shLabels.Pixel(x, y, flipRows);
-                    int label = labelPixel.R | (labelPixel.G << 8);
-                    int paletteX = label % 64;
-                    int paletteY = label / 64;
-                    if (paletteY >= shCentroids.Height)
-                        throw new FormatException($"SOG SH label {label} is outside the centroid palette.");
-                    for (int k = 0; k < shCoefficients; k++)
-                    {
-                        Rgba32 coefficient = shCentroids.Pixel(paletteX * shCoefficients + k, paletteY, flipRows);
-                        float r = version == 2 ? shCodebook[coefficient.R] : Mathf.Lerp(shMin, shMax, coefficient.R / 255f);
-                        float g = version == 2 ? shCodebook[coefficient.G] : Mathf.Lerp(shMin, shMax, coefficient.G / 255f);
-                        float b = version == 2 ? shCodebook[coefficient.B] : Mathf.Lerp(shMin, shMax, coefficient.B / 255f);
-                        float sign = ShSign(sourceCoordinates, k);
-                        shValues[k] = sign * new Vector3(r, g, b);
-                    }
-                    sink.SetSH(i, shValues);
-                }
+                    int x = i % meansLow.Width;
+                    int y = i / meansLow.Width;
+                    Rgba32 low = meansLow.Pixel(x, y, flipRows);
+                    Rgba32 high = meansHigh.Pixel(x, y, flipRows);
+                    Rgba32 scalePixel = scales.Pixel(x, y, flipRows);
+                    Rgba32 quatPixel = quats.Pixel(x, y, flipRows);
+                    Rgba32 colorPixel = sh0.Pixel(x, y, flipRows);
 
-                if ((i & 0x3fff) == 0) progress?.Invoke("Decoding SOG splats", i / (float)count);
+                    float nx = Mathf.Lerp(meansMin[0], meansMax[0], ((high.R << 8) | low.R) / 65535f);
+                    float ny = Mathf.Lerp(meansMin[1], meansMax[1], ((high.G << 8) | low.G) / 65535f);
+                    float nz = Mathf.Lerp(meansMin[2], meansMax[2], ((high.B << 8) | low.B) / 65535f);
+                    Vector3 position = new(px * Unlog(nx), py * Unlog(ny), pz * Unlog(nz));
+                    rangeMin = Vector3.Min(rangeMin, position);
+                    rangeMax = Vector3.Max(rangeMax, position);
+
+                    float sx = version == 2 ? scaleCodebook[scalePixel.R] : Mathf.Lerp(scaleMin[0], scaleMax[0], scalePixel.R / 255f);
+                    float sy = version == 2 ? scaleCodebook[scalePixel.G] : Mathf.Lerp(scaleMin[1], scaleMax[1], scalePixel.G / 255f);
+                    float sz = version == 2 ? scaleCodebook[scalePixel.B] : Mathf.Lerp(scaleMin[2], scaleMax[2], scalePixel.B / 255f);
+                    var scale = new Vector3(Mathf.Exp(sx), Mathf.Exp(sy), Mathf.Exp(sz));
+
+                    Quaternion q = DecodeQuaternion(quatPixel);
+                    var qWxyz = new Vector4(q.w, qxSign * q.x, qySign * q.y, qzSign * q.z).normalized;
+
+                    float dcR = version == 2 ? sh0Codebook[colorPixel.R] : Mathf.Lerp(sh0Min[0], sh0Max[0], colorPixel.R / 255f);
+                    float dcG = version == 2 ? sh0Codebook[colorPixel.G] : Mathf.Lerp(sh0Min[1], sh0Max[1], colorPixel.G / 255f);
+                    float dcB = version == 2 ? sh0Codebook[colorPixel.B] : Mathf.Lerp(sh0Min[2], sh0Max[2], colorPixel.B / 255f);
+                    float alpha = version == 2 ? colorPixel.A / 255f : Sigmoid(Mathf.Lerp(sh0Min[3], sh0Max[3], colorPixel.A / 255f));
+                    sink.SetSplat(i, position, scale, qWxyz, new Vector4(dcR, dcG, dcB, alpha));
+
+                    if (shBands > 0)
+                    {
+                        Rgba32 labelPixel = shLabels.Pixel(x, y, flipRows);
+                        int label = labelPixel.R | (labelPixel.G << 8);
+                        int paletteX = label % 64;
+                        int paletteY = label / 64;
+                        if (paletteY >= shCentroids.Height)
+                            throw new FormatException($"SOG SH label {label} is outside the centroid palette.");
+                        for (int k = 0; k < shCoefficients; k++)
+                        {
+                            Rgba32 coefficient = shCentroids.Pixel(paletteX * shCoefficients + k, paletteY, flipRows);
+                            float r = version == 2 ? shCodebook[coefficient.R] : Mathf.Lerp(shMin, shMax, coefficient.R / 255f);
+                            float g = version == 2 ? shCodebook[coefficient.G] : Mathf.Lerp(shMin, shMax, coefficient.G / 255f);
+                            float b = version == 2 ? shCodebook[coefficient.B] : Mathf.Lerp(shMin, shMax, coefficient.B / 255f);
+                            float sign = ShSign(sourceCoordinates, k);
+                            shValues[k] = sign * new Vector3(r, g, b);
+                        }
+                        sink.SetSH(i, shValues);
+                    }
+                }
             }
+
+            // Chunks are independent: each writes distinct splat indices and accumulates its own
+            // bounds, merged here. Min/max are exact operations, so the merged bounds are identical
+            // to a serial pass regardless of chunk order. Sinks that cannot take concurrent writes
+            // run the same chunks in order on this thread.
+            object boundsLock = new object();
+            GsplatParallel.ForRange(count, (start, end) =>
+            {
+                Vector3 chunkMin = Vector3.positiveInfinity;
+                Vector3 chunkMax = Vector3.negativeInfinity;
+                DecodeRange(start, end, new Vector3[shCoefficients], ref chunkMin, ref chunkMax);
+                lock (boundsLock)
+                {
+                    boundsMin = Vector3.Min(boundsMin, chunkMin);
+                    boundsMax = Vector3.Max(boundsMax, chunkMax);
+                }
+            }, progress, "Decoding SOG splats", allowParallel: sink.SupportsParallelWrites);
 
             sink.End(new Bounds((boundsMin + boundsMax) * 0.5f, boundsMax - boundsMin));
             progress?.Invoke("Decoding SOG splats", 1f);
@@ -255,9 +293,27 @@ namespace Gsplat.Formats
             return JsonValues.Float(value, $"shN.{name}");
         }
 
-        static DecodedImage DecodeImage(Func<string, byte[]> resolver, string filename)
+        static DecodedImage[] DecodeImages(Func<string, byte[]> resolveFile, string[] filenames)
         {
-            byte[] bytes = resolver(filename) ?? throw new FileNotFoundException($"SOG image '{filename}' was not resolved.");
+            // Resolve every entry before decoding: the zip/archive reader is not safe for
+            // concurrent access, while the WebP decodes themselves are independent native calls.
+            var encoded = new byte[filenames.Length][];
+            for (int i = 0; i < filenames.Length; i++)
+                encoded[i] = resolveFile(filenames[i]) ??
+                    throw new FileNotFoundException($"SOG image '{filenames[i]}' was not resolved.");
+            var images = new DecodedImage[filenames.Length];
+            var actions = new Action[filenames.Length];
+            for (int i = 0; i < filenames.Length; i++)
+            {
+                int index = i;
+                actions[i] = () => images[index] = DecodeImage(encoded[index], filenames[index]);
+            }
+            GsplatParallel.Invoke(actions);
+            return images;
+        }
+
+        static DecodedImage DecodeImage(byte[] bytes, string filename)
+        {
             int width, height;
             Texture2DExt.GetWebPDimensions(bytes, out width, out height);
             byte[] rgba = Texture2DExt.LoadRGBAFromWebP(bytes, ref width, ref height, false, out Error error);
