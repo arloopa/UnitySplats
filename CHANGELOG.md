@@ -7,15 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-16
+
 ### Added
 
-- Opt-out CPU-parallel SOG decoding. WebP images now decode concurrently and the per-splat loop runs in contiguous chunks across thread-pool workers, so large SOG files load several times faster. Spark's `LoadFromDecoded` packing loop (buffered APIs, GLB, editor import) is chunk-parallel as well. Decoded output is bit-identical to the serial path; `GsplatDecodeOptions.UseParallelDecode` (default true) and `GsplatDecodeOptions.MaxDecodeWorkers` control it, and WebGL players always decode serially.
-- CPU-parallel PLY and SPZ decoding, and parallel `GsplatDecodedData.Validate`. Standard PLY files whose vertex properties are all 32-bit floats are read in 64 MB stages of whole splat records instead of one scalar at a time (~29 s saved on a 5.2M-splat file), and each stage is decoded in chunked parallel ranges before the next is read, so memory stays at one stage buffer for any file size. SPZ per-splat decoding runs on workers as well; `Validate` checks every splat and SH coefficient in chunked ranges. All bit-identical to the serial path. PLY files with non-float32 vertex properties keep the original per-scalar loop, and the options above still force every path serial.
+- PLY, SOG and SPZ files now decode on all CPU cores, in Editor imports and in `GsplatRuntimeLoader`. SOG images decode concurrently, and Spark packing (GLB and the buffered reader APIs) and `GsplatDecodedData.Validate` run in parallel as well. On an 8-core, 16-thread CPU, PLY and SOG files loaded about 5–7× faster and SPZ files about 3–5× faster. The decoded splats are bit-identical to single-threaded decoding. Contributed by clock-worked in #6.
+- `GsplatDecodeOptions.UseParallelDecode` (default `true`) switches parallel decoding off, and `GsplatDecodeOptions.MaxDecodeWorkers` caps the worker count (default `0`: one less than the logical core count, at most 16). WebGL players always decode on one thread.
 
 ### Changed
 
-- Progress callbacks passed to `GsplatRuntimeLoader` and the format readers are still only invoked on the calling thread, also when decoding runs on workers, so callbacks that touch main-thread-only APIs such as `EditorUtility.DisplayProgressBar` or UI keep working.
-- Standard PLY bounds are now computed from the exact minimum and maximum, like SOG and SPZ. They can differ from earlier versions in the last bit; splat data is unchanged.
+- Standard PLY files whose vertex properties are all 32-bit floats are read in 64 MB blocks of whole splats instead of one value at a time, and each block is decoded before the next is read, so memory stays at one block for any file size. Files with other property types keep the previous reader.
+- Progress callbacks still run only on the thread that called the loader, also when decoding uses worker threads, so callbacks that use main-thread-only APIs such as `EditorUtility.DisplayProgressBar` or UI keep working.
+- Standard PLY bounds are now computed from the exact minimum and maximum, like SOG and SPZ, so they can differ from earlier versions in the last bit. Splat data is unchanged.
 
 ## [2.2.0] - 2026-12-07
 
@@ -149,7 +152,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed URP compilation on Unity 6000.4 and newer, where the legacy `ScriptableRenderPass.Execute` override was removed in favor of RenderGraph.
 - Fixed Project-to-Hierarchy drag-and-drop on Unity 6000.4 and newer by using the 64-bit `EntityId` handler instead of the obsolete 32-bit `InstanceID` delegate.
 
-[unreleased]: https://github.com/arloopa/UnitySplats/compare/v2.2.0...HEAD
+[unreleased]: https://github.com/arloopa/UnitySplats/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/arloopa/UnitySplats/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/arloopa/UnitySplats/compare/v2.1.2...v2.2.0
 [2.1.2]: https://github.com/arloopa/UnitySplats/compare/v2.1.1...v2.1.2
 [2.1.1]: https://github.com/arloopa/UnitySplats/compare/v2.1.0...v2.1.1
