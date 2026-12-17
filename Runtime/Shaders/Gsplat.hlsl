@@ -185,7 +185,13 @@ bool InitCorner(SplatSource source, SplatCovariance covariance, SplatCenter cent
         return false;
     }
 
-    float2 diagonalVector = normalize(float2(offDiagonal, lambda1 - diagonal1));
+    float2 principalAxis = float2(offDiagonal, lambda1 - diagonal1);
+    #ifdef GSPLAT_STREAMED_BUFFER
+    // An isotropic or X-aligned covariance can have an exact zero eigenvector in this form.
+    float2 diagonalVector = any(principalAxis != 0.0) ? normalize(principalAxis) : float2(1.0, 0.0);
+    #else
+    float2 diagonalVector = normalize(principalAxis);
+    #endif
     float2 v1 = l1 * diagonalVector;
     float2 v2 = l2 * float2(diagonalVector.y, -diagonalVector.x);
 

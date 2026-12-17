@@ -815,8 +815,14 @@ namespace Gsplat
         /// <summary>True when 2+ active renderers are being globally merged this frame.</summary>
         public bool GlobalRenderEnabled { get; private set; }
 
-        /// <summary>True when the wave-op GPU radix sorter is available.</summary>
-        public bool GpuSortEnabled => !GsplatUtils.UseVertexDataTextures && m_sortPass is { Valid: true };
+        GsplatSortPass ValidWaveSortPass => m_sortPass is { Valid: true } ? m_sortPass : null;
+
+        /// <summary>True when the wave-op GPU radix sorter is usable with ordinary splat data.</summary>
+        public bool GpuSortEnabled => !GsplatUtils.UseVertexDataTextures && ValidWaveSortPass != null;
+
+        // Share the ordinary kernels and their support check, not ordinary data representation:
+        // streamed WebGPU already uses structured centers even when ordinary Web assets use textures.
+        internal GsplatSortPass StreamWaveSortPass => ValidWaveSortPass;
 
         /// <summary>True when sorting is using the portable CPU fallback.</summary>
         public bool CpuFallbackEnabled => !GpuSortEnabled && CpuFallbackSupported;

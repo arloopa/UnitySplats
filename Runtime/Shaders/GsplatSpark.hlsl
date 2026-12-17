@@ -6,7 +6,9 @@
 
 #include "Gsplat.hlsl"
 #include "GsplatSkinning.hlsl"
-#ifdef GSPLAT_VERTEX_TEXTURES
+#if defined(GSPLAT_STREAMED_BUFFER)
+// Streamed pages bind centers and core attributes as separate fixed-layout planes.
+#elif defined(GSPLAT_VERTEX_TEXTURES)
 Texture2D<float4> _PackedSplatsTexture;
 int _PackedSplatsTextureWidth;
 
@@ -91,16 +93,45 @@ void UnpackSplat(uint4 packedData, out float4 color, out float3 modelCenter, out
     quat = DecodeQuatOctXyz88R8(uQuat);
 }
 
+#ifdef GSPLAT_STREAMED_BUFFER
+// The order buffer addresses physical point slots in both planes. Positions stay float32
+// because half coordinates can move distant splats enough to change depth order and projection.
+// Keep the 12-byte core ABI in sync with SogStreamRawPagePacker in SogStreamPageCodec.cs:
+// word 0 = RGBA8 (R in the low byte), word 1 = low 24 bits of octahedral axis/angle,
+// word 2 = three low XYZ log-scale bytes. Unused high bytes are not shader flags.
+StructuredBuffer<float3> _StreamedCenterBuffer;
+StructuredBuffer<uint3> _StreamedCoreBuffer;
+#endif
+
 bool InitSplatData(SplatSource source, float4x4 modelView, bool antialiased,
                    out SplatCenter center, out SplatCorner corner, out float4 color,
                    out float3 modelCenter, out float3 modelNormal)
 {
-    uint4 packedSplat = LoadPackedSplat(source.id);
     float3 scale;
-    float4 quat;
-    UnpackSplat(packedSplat, color, modelCenter, scale, quat);
-    SplatCovariance cov = CalcCovariance(quat, scale);
-    modelNormal = GsplatThinAxisNormal(quat, scale);
+    float4 rotation;
+    #ifdef GSPLAT_STREAMED_BUFFER
+    uint3 packed = _StreamedCoreBuffer[source.id];
+    uint4 uColor = uint4(packed.x & 0xFFU, (packed.x >> 8u) & 0xFFU,
+        (packed.x >> 16u) & 0xFFU, (packed.x >> 24u) & 0xFFU);
+    color = float4(uColor) / 255.0;
+    modelCenter = _StreamedCenterBuffer[source.id];
+    uint3 uScale = uint3(packed.z & 0xFFU, (packed.z >> 8u) & 0xFFU,
+        (packed.z >> 16u) & 0xFFU);
+    float lnScaleScale = (LN_SCALE_MAX - LN_SCALE_MIN) / 254.0;
+    // Zero means a collapsed axis; nonzero bytes span the natural-log interval with 254 steps.
+    scale = float3(
+        (uScale.x == 0u) ? 0.0 : exp(LN_SCALE_MIN + float(uScale.x - 1u) * lnScaleScale),
+        (uScale.y == 0u) ? 0.0 : exp(LN_SCALE_MIN + float(uScale.y - 1u) * lnScaleScale),
+        (uScale.z == 0u) ? 0.0 : exp(LN_SCALE_MIN + float(uScale.z - 1u) * lnScaleScale));
+    // The streamed packer encodes a Unity rotation; the decoder returns XYZW but covariance uses WXYZ.
+    rotation = DecodeQuatOctXyz88R8(packed.y & 0x00FFFFFFU).wxyz;
+    #else
+    uint4 packedSplat = LoadPackedSplat(source.id);
+    // Keep the existing ordinary Spark unpacking path unchanged.
+    UnpackSplat(packedSplat, color, modelCenter, scale, rotation);
+    #endif
+    SplatCovariance cov = CalcCovariance(rotation, scale);
+    modelNormal = GsplatThinAxisNormal(rotation, scale);
     GsplatApplySkinningSurface(source.id, modelCenter, cov, modelNormal);
     if (!InitCenter(modelView, modelCenter, center))
         return false;
@@ -140,8 +171,10 @@ StructuredBuffer<uint4> _PackedSH4Buffer;
 #endif
 #endif
 
-void InitSH(uint id, out float3 sh[SH_COEFFS])
+void InitSH(uint id, int degree, out float3 sh[SH_COEFFS])
 {
+    // The variant describes storage. Stop before loading the first unused band.
+    [unroll] for (int i = 3; i < SH_COEFFS; ++i) sh[i] = 0;
     #ifdef GSPLAT_VERTEX_TEXTURES
     uint sh1Index = id * 2u;
     uint2 packedSH1 = uint2(
@@ -149,41 +182,8 @@ void InitSH(uint id, out float3 sh[SH_COEFFS])
             int3(GsplatLinearTextureCoord(sh1Index, _PackedSH1TextureWidth), 0))),
         GsplatDecodeTextureUInt(_PackedSH1Texture.Load(
             int3(GsplatLinearTextureCoord(sh1Index + 1u, _PackedSH1TextureWidth), 0))));
-    #if defined(SH_BANDS_2) || defined(SH_BANDS_3) || defined(SH_BANDS_4)
-    uint sh2Index = id * 4u;
-    uint4 packedSH2 = uint4(
-        GsplatDecodeTextureUInt(_PackedSH2Texture.Load(int3(GsplatLinearTextureCoord(sh2Index, _PackedSH2TextureWidth), 0))),
-        GsplatDecodeTextureUInt(_PackedSH2Texture.Load(int3(GsplatLinearTextureCoord(sh2Index + 1u, _PackedSH2TextureWidth), 0))),
-        GsplatDecodeTextureUInt(_PackedSH2Texture.Load(int3(GsplatLinearTextureCoord(sh2Index + 2u, _PackedSH2TextureWidth), 0))),
-        GsplatDecodeTextureUInt(_PackedSH2Texture.Load(int3(GsplatLinearTextureCoord(sh2Index + 3u, _PackedSH2TextureWidth), 0))));
-    #endif
-    #if defined(SH_BANDS_3) || defined(SH_BANDS_4)
-    uint sh3Index = id * 4u;
-    uint4 packedSH3 = uint4(
-        GsplatDecodeTextureUInt(_PackedSH3Texture.Load(int3(GsplatLinearTextureCoord(sh3Index, _PackedSH3TextureWidth), 0))),
-        GsplatDecodeTextureUInt(_PackedSH3Texture.Load(int3(GsplatLinearTextureCoord(sh3Index + 1u, _PackedSH3TextureWidth), 0))),
-        GsplatDecodeTextureUInt(_PackedSH3Texture.Load(int3(GsplatLinearTextureCoord(sh3Index + 2u, _PackedSH3TextureWidth), 0))),
-        GsplatDecodeTextureUInt(_PackedSH3Texture.Load(int3(GsplatLinearTextureCoord(sh3Index + 3u, _PackedSH3TextureWidth), 0))));
-    #endif
-    #ifdef SH_BANDS_4
-    uint sh4Index = id * 4u;
-    uint4 packedSH4 = uint4(
-        GsplatDecodeTextureUInt(_PackedSH4Texture.Load(int3(GsplatLinearTextureCoord(sh4Index, _PackedSH4TextureWidth), 0))),
-        GsplatDecodeTextureUInt(_PackedSH4Texture.Load(int3(GsplatLinearTextureCoord(sh4Index + 1u, _PackedSH4TextureWidth), 0))),
-        GsplatDecodeTextureUInt(_PackedSH4Texture.Load(int3(GsplatLinearTextureCoord(sh4Index + 2u, _PackedSH4TextureWidth), 0))),
-        GsplatDecodeTextureUInt(_PackedSH4Texture.Load(int3(GsplatLinearTextureCoord(sh4Index + 3u, _PackedSH4TextureWidth), 0))));
-    #endif
     #else
     uint2 packedSH1 = _PackedSH1Buffer[id];
-    #if defined(SH_BANDS_2) || defined(SH_BANDS_3) || defined(SH_BANDS_4)
-    uint4 packedSH2 = _PackedSH2Buffer[id];
-    #endif
-    #if defined(SH_BANDS_3) || defined(SH_BANDS_4)
-    uint4 packedSH3 = _PackedSH3Buffer[id];
-    #endif
-    #ifdef SH_BANDS_4
-    uint4 packedSH4 = _PackedSH4Buffer[id];
-    #endif
     #endif
 
     // Extract sint7 values packed into 2 x uint32
@@ -203,6 +203,17 @@ void InitSH(uint id, out float3 sh[SH_COEFFS])
         int(packedSH1.y << 1u) >> 25
     ) / 63.0;
     #if defined(SH_BANDS_2) || defined(SH_BANDS_3) || defined(SH_BANDS_4)
+    if (degree < 2) return;
+    #ifdef GSPLAT_VERTEX_TEXTURES
+    uint sh2Index = id * 4u;
+    uint4 packedSH2 = uint4(
+        GsplatDecodeTextureUInt(_PackedSH2Texture.Load(int3(GsplatLinearTextureCoord(sh2Index, _PackedSH2TextureWidth), 0))),
+        GsplatDecodeTextureUInt(_PackedSH2Texture.Load(int3(GsplatLinearTextureCoord(sh2Index + 1u, _PackedSH2TextureWidth), 0))),
+        GsplatDecodeTextureUInt(_PackedSH2Texture.Load(int3(GsplatLinearTextureCoord(sh2Index + 2u, _PackedSH2TextureWidth), 0))),
+        GsplatDecodeTextureUInt(_PackedSH2Texture.Load(int3(GsplatLinearTextureCoord(sh2Index + 3u, _PackedSH2TextureWidth), 0))));
+    #else
+    uint4 packedSH2 = _PackedSH2Buffer[id];
+    #endif
     // Extract sint8 values packed into 4 x uint32
     sh[3] = float3(
         int(packedSH2.x << 24u) >> 24,
@@ -231,6 +242,17 @@ void InitSH(uint id, out float3 sh[SH_COEFFS])
     ) / 127.0;
     #endif
     #if defined(SH_BANDS_3) || defined(SH_BANDS_4)
+    if (degree < 3) return;
+    #ifdef GSPLAT_VERTEX_TEXTURES
+    uint sh3Index = id * 4u;
+    uint4 packedSH3 = uint4(
+        GsplatDecodeTextureUInt(_PackedSH3Texture.Load(int3(GsplatLinearTextureCoord(sh3Index, _PackedSH3TextureWidth), 0))),
+        GsplatDecodeTextureUInt(_PackedSH3Texture.Load(int3(GsplatLinearTextureCoord(sh3Index + 1u, _PackedSH3TextureWidth), 0))),
+        GsplatDecodeTextureUInt(_PackedSH3Texture.Load(int3(GsplatLinearTextureCoord(sh3Index + 2u, _PackedSH3TextureWidth), 0))),
+        GsplatDecodeTextureUInt(_PackedSH3Texture.Load(int3(GsplatLinearTextureCoord(sh3Index + 3u, _PackedSH3TextureWidth), 0))));
+    #else
+    uint4 packedSH3 = _PackedSH3Buffer[id];
+    #endif
     // Extract sint6 values packed into 4 x uint32
     sh[8] = float3(
         int(packedSH3.x << 26u) >> 26,
@@ -269,6 +291,17 @@ void InitSH(uint id, out float3 sh[SH_COEFFS])
     ) / 31.0;
     #endif
     #ifdef SH_BANDS_4
+    if (degree < 4) return;
+    #ifdef GSPLAT_VERTEX_TEXTURES
+    uint sh4Index = id * 4u;
+    uint4 packedSH4 = uint4(
+        GsplatDecodeTextureUInt(_PackedSH4Texture.Load(int3(GsplatLinearTextureCoord(sh4Index, _PackedSH4TextureWidth), 0))),
+        GsplatDecodeTextureUInt(_PackedSH4Texture.Load(int3(GsplatLinearTextureCoord(sh4Index + 1u, _PackedSH4TextureWidth), 0))),
+        GsplatDecodeTextureUInt(_PackedSH4Texture.Load(int3(GsplatLinearTextureCoord(sh4Index + 2u, _PackedSH4TextureWidth), 0))),
+        GsplatDecodeTextureUInt(_PackedSH4Texture.Load(int3(GsplatLinearTextureCoord(sh4Index + 3u, _PackedSH4TextureWidth), 0))));
+    #else
+    uint4 packedSH4 = _PackedSH4Buffer[id];
+    #endif
     // Extract sint4 values packed into 4 x uint32 (8 values per word; 5 unused tail slots).
     // value i (i in [0..26]) lives in word i/8 at bit offset (i%8)*4.
     // sh[15] = values 0,1,2 → word 0 bits 0,4,8

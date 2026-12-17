@@ -61,9 +61,12 @@ int _SHTextureWidth;
 StructuredBuffer<float4> _SHBuffer;
 #endif
 
-void InitSH(uint id, out float3 sh[SH_COEFFS])
+void InitSH(uint id, int degree, out float3 sh[SH_COEFFS])
 {
-    for (int i = 0; i < SH_COEFFS; i++)
+    // Keep the stored stride when evaluating fewer bands.
+    int count = min(SH_COEFFS, degree * (degree + 2));
+    [unroll] for (int i = 0; i < SH_COEFFS; ++i) sh[i] = 0;
+    for (int i = 0; i < count; i++)
     {
         #ifdef GSPLAT_VERTEX_TEXTURES
         uint index = id * (uint)SH_COEFFS + (uint)i;

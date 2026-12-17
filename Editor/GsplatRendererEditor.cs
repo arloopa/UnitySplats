@@ -2,6 +2,7 @@
 // Copyright (c) 2026 ARLOOPA
 // SPDX-License-Identifier: MIT
 
+using System.Collections.Generic;
 using System.Linq;
 using UnityEditor;
 using UnityEngine;
@@ -17,7 +18,6 @@ namespace Gsplat.Editor
         public override void OnInspectorGUI()
         {
             var rendererTargets = RendererTargets;
-            FitNewBoxCollidersToAssetBounds(rendererTargets);
             serializedObject.Update();
 
             DrawPropertiesExcluding(serializedObject, "m_Script",
@@ -50,7 +50,12 @@ namespace Gsplat.Editor
                 .Select(renderer => (int)renderer.GsplatAsset.SHBands)
                 .DefaultIfEmpty(3)
                 .Min();
-            var property = serializedObject.FindProperty(nameof(GsplatRenderer.SHDegree));
+            DrawShDegree(serializedObject.FindProperty(nameof(GsplatRenderer.SHDegree)), maxShBands);
+        }
+
+        internal static void DrawShDegree(SerializedProperty property, int maxShBands)
+        {
+            // Clamp only the displayed value so switching to a lower-band source preserves the requested maximum.
 
             EditorGUI.showMixedValue = property.hasMultipleDifferentValues;
             EditorGUI.BeginChangeCheck();
@@ -133,49 +138,12 @@ namespace Gsplat.Editor
 
         static void DrawColliderControls(GsplatRenderer[] renderers)
         {
-            var eligible = renderers
-                .Where(renderer => renderer.GsplatAsset && renderer.TryGetComponent<BoxCollider>(out _))
-                .ToArray();
-            if (eligible.Length == 0)
-                return;
-
-            string label = eligible.Length == 1
-                ? "Fit Box Collider to Splat Bounds"
-                : $"Fit {eligible.Length} Box Colliders to Splat Bounds";
-            if (!GUILayout.Button(new GUIContent(label,
-                    "Copies each selected splat asset's local bounding box into the BoxCollider on the same GameObject.")))
-                return;
-
-            var colliders = eligible.Select(renderer => renderer.GetComponent<BoxCollider>()).ToArray();
-            Undo.RecordObjects(colliders, "Fit Box Colliders to Splat Bounds");
-            foreach (var renderer in eligible)
-            {
-                renderer.FitBoxColliderToAssetBounds();
-                EditorUtility.SetDirty(renderer.GetComponent<BoxCollider>());
-            }
-        }
-
-        static void FitNewBoxCollidersToAssetBounds(GsplatRenderer[] renderers)
-        {
+            var eligible = new List<GsplatBoxColliderEditor.FitTarget>(renderers.Length);
             foreach (var renderer in renderers)
-            {
-                if (!renderer.GsplatAsset || !renderer.TryGetComponent(out BoxCollider boxCollider))
-                    continue;
-
-                // A newly added BoxCollider has Unity's default local bounds. Fit only that state
-                // during inspector redraws so intentional collider edits are not continually lost.
-                if (boxCollider.center != Vector3.zero || boxCollider.size != Vector3.one)
-                    continue;
-
-                Bounds assetBounds = renderer.GsplatAsset.Bounds;
-                if (assetBounds.center == boxCollider.center && assetBounds.size == boxCollider.size)
-                    continue;
-
-                Undo.RecordObject(boxCollider, "Fit Box Collider to Splat Bounds");
-                renderer.FitBoxColliderToAssetBounds();
-                EditorUtility.SetDirty(boxCollider);
-            }
+                if (renderer.GsplatAsset &&
+                    GsplatBoxColliderEditor.TryGetTarget(renderer, renderer.GsplatAsset.Bounds, out var target))
+                    eligible.Add(target);
+            GsplatBoxColliderEditor.Draw(eligible);
         }
-
     }
 }

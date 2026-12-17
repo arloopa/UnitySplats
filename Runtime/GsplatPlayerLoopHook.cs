@@ -18,6 +18,9 @@ namespace Gsplat
 #endif
     public static class GsplatPlayerLoopHook
     {
+        // No streaming scheduler is attached until a session needs the same LateUpdate boundary.
+        internal static PlayerLoopSystem.UpdateFunction StreamUpdate { get; set; }
+
 #if UNITY_EDITOR
         static GsplatPlayerLoopHook()
         {
@@ -91,6 +94,7 @@ namespace Gsplat
             // different result from the normal Play-mode camera path.
             GsplatRelighting.SynchronizeGameCameras();
             GsplatSorter.Instance.Update();
+            StreamUpdate?.Invoke();
         }
     }
 }

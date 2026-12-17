@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Experimental Streamed SOG LOD for Unity 6 URP RenderGraph. It accepts a version 1 LOD manifest with unpacked SOG v1/v2 shards at SH0–SH3, with ZIP input in the Editor. Native support is limited to eligible Direct3D 11/12, Vulkan and Metal devices. Web players require WebGPU. XR, other render pipelines, and cross-renderer streamed transparency sorting are not supported.
+- Create lightweight stream descriptors, preview raw data in Scene View, and explicitly bake, publish, or remove embedded output. The Inspector shows source bounds, SH degree and per-level counts. Local and CI builds use the same publication checks.
+- Set the TARGET point count applied to each stream and shared CPU/GPU caps (defaults: 4,000,000 points, 352 MiB CPU, 256 MiB GPU). The scheduler establishes coarse coverage before refining nearby regions; it can skip intermediate levels. The renderer reports readiness, coverage, quality and capacity limits.
+- Stream from a local path, StreamingAssets, or an HTTP(S) manifest, or play published blocks. Native readers prepare pages on a worker. Web readers share a bounded main-thread preparation allowance. The scheduler reuses validated input across read batches when the memory budget and demand allow it. Raw read reordering is bounded by distance and fairness; define `GSPLAT_LOD_DISABLE_RAW_REORDERING` to keep the original order.
+- Display streamed splats with GPU radix sorting where available, asynchronous CPU sorting on native platforms, and optional WebGPU native workers or cooperative sorting on Web. Scene View supports bounds picking and fitting existing Box Colliders. Live point-size and SH controls change drawing without reopening the stream.
+
 ## [2.3.0] - 2026-12-16
 
 ### Added

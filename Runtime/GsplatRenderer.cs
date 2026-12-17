@@ -254,13 +254,7 @@ namespace Gsplat
             if (!GsplatAsset || !TryGetComponent(out BoxCollider boxCollider))
                 return false;
 
-            Bounds assetBounds = GsplatAsset.Bounds;
-            if (boxCollider.center == assetBounds.center && boxCollider.size == assetBounds.size)
-                return false;
-
-            boxCollider.center = assetBounds.center;
-            boxCollider.size = assetBounds.size;
-            return true;
+            return GsplatBoundsUtility.FitBoxCollider(boxCollider, GsplatAsset.Bounds);
         }
 
         public GsplatCutout[] Cutouts

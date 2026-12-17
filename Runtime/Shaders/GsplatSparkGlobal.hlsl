@@ -120,20 +120,13 @@ bool InitGlobalSplatData(GlobalSplatSource source, out SplatCenter center, out S
 }
 
 #ifndef SH_BANDS_0
-void InitGlobalSH(GlobalSplatSource source, out float3 sh[SH_COEFFS])
+void InitGlobalSH(GlobalSplatSource source, int degree, out float3 sh[SH_COEFFS])
 {
     uint globalIdx = _RendererOffsets[source.rendererId] + source.id;
 
+    // The variant describes storage. Stop before loading the first unused band.
+    [unroll] for (int i = 3; i < SH_COEFFS; ++i) sh[i] = 0;
     uint2 packedSH1 = _GlobalSH1Buffer[globalIdx];
-    #if defined(SH_BANDS_2) || defined(SH_BANDS_3) || defined(SH_BANDS_4)
-    uint4 packedSH2 = _GlobalSH2Buffer[globalIdx];
-    #endif
-    #if defined(SH_BANDS_3) || defined(SH_BANDS_4)
-    uint4 packedSH3 = _GlobalSH3Buffer[globalIdx];
-    #endif
-    #ifdef SH_BANDS_4
-    uint4 packedSH4 = _GlobalSH4Buffer[globalIdx];
-    #endif
 
     // Decode identically to GsplatSpark.hlsl InitSH.
     sh[0] = float3(
@@ -152,6 +145,8 @@ void InitGlobalSH(GlobalSplatSource source, out float3 sh[SH_COEFFS])
         int(packedSH1.y << 1u) >> 25
     ) / 63.0;
     #if defined(SH_BANDS_2) || defined(SH_BANDS_3) || defined(SH_BANDS_4)
+    if (degree < 2) return;
+    uint4 packedSH2 = _GlobalSH2Buffer[globalIdx];
     sh[3] = float3(
         int(packedSH2.x << 24u) >> 24,
         int(packedSH2.x << 16u) >> 24,
@@ -179,6 +174,8 @@ void InitGlobalSH(GlobalSplatSource source, out float3 sh[SH_COEFFS])
     ) / 127.0;
     #endif
     #if defined(SH_BANDS_3) || defined(SH_BANDS_4)
+    if (degree < 3) return;
+    uint4 packedSH3 = _GlobalSH3Buffer[globalIdx];
     sh[8] = float3(
         int(packedSH3.x << 26u) >> 26,
         int(packedSH3.x << 20u) >> 26,
@@ -216,6 +213,8 @@ void InitGlobalSH(GlobalSplatSource source, out float3 sh[SH_COEFFS])
     ) / 31.0;
     #endif
     #ifdef SH_BANDS_4
+    if (degree < 4) return;
+    uint4 packedSH4 = _GlobalSH4Buffer[globalIdx];
     // Extract sint4 values packed into 4 x uint32 (8 values per word; 5 unused tail slots).
     // value i (i in [0..26]) lives in word i/8 at bit offset (i%8)*4.
     sh[15] = float3(

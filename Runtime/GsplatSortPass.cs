@@ -59,6 +59,10 @@ namespace Gsplat
             public GraphicsBuffer PassHistBuffer;
             public GraphicsBuffer GlobalHistBuffer;
 
+            internal static long WorkspaceBytes(uint count) => checked(8L * count +
+                4L * GsplatUtils.DivRoundUp(count, k_deviceRadixSortPartitionSize) * k_deviceRadixSortRadix +
+                4L * k_deviceRadixSortRadix * k_deviceRadixSortPasses);
+
             public static SupportResources Load(uint count)
             {
                 if (count > k_MaxKeys)
@@ -72,16 +76,24 @@ namespace Gsplat
                 var reducedScratchBufferSize = k_deviceRadixSortRadix * k_deviceRadixSortPasses;
 
                 var target = GraphicsBuffer.Target.Structured;
-                var resources = new SupportResources
+                var resources = new SupportResources();
+                try
                 {
-                    AltBuffer = new GraphicsBuffer(target, (int)count, 4) { name = "DeviceRadixAlt" },
-                    AltPayloadBuffer = new GraphicsBuffer(target, (int)count, 4) { name = "DeviceRadixAltPayload" },
-                    PassHistBuffer = new GraphicsBuffer(target, (int)scratchBufferSize, 4)
-                        { name = "DeviceRadixPassHistogram" },
-                    GlobalHistBuffer = new GraphicsBuffer(target, (int)reducedScratchBufferSize, 4)
-                        { name = "DeviceRadixGlobalHistogram" },
-                };
-                return resources;
+                    resources.AltBuffer = new GraphicsBuffer(target, (int)count, 4) { name = "DeviceRadixAlt" };
+                    resources.AltPayloadBuffer = new GraphicsBuffer(target, (int)count, 4)
+                        { name = "DeviceRadixAltPayload" };
+                    resources.PassHistBuffer = new GraphicsBuffer(target, (int)scratchBufferSize, 4)
+                        { name = "DeviceRadixPassHistogram" };
+                    resources.GlobalHistBuffer = new GraphicsBuffer(target, (int)reducedScratchBufferSize, 4)
+                        { name = "DeviceRadixGlobalHistogram" };
+                    return resources;
+                }
+                catch
+                {
+                    // A failed later plane must not leave earlier native allocations outside either ledger.
+                    resources.Dispose();
+                    throw;
+                }
             }
 
             public void Dispose()
