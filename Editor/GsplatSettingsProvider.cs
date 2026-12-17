@@ -42,11 +42,13 @@ namespace Gsplat.Editor
             if (nativeSort.boolValue)
             {
                 EditorGUILayout.HelpBox(
-                    "Requires a Unity 6000+ WebGPU player, native C/C++ multithreading in Player Settings, " +
-                    "shared memory/cross-origin isolation and available precreated workers. Otherwise Web uses " +
-                    "main-thread CPU sorting. CPU-skinned models also use the existing fallback. " +
-                    "Confirm 'Native WebGPU radix sorting active' in the player log. " +
-                    "The worker count is fixed at startup, and the pool persists until the page closes.",
+                    "Optional for ordinary splats and streamed SOG on Unity 6000+ WebGPU. Native CPU sorting requires " +
+                    "native C/C++ multithreading in Player Settings, cross-origin isolation/shared memory and available " +
+                    "precreated workers. This option does not enable threads. Without native workers, ordinary splats " +
+                    "keep their existing main-thread fallback; CPU-skinned models also keep their existing fallback. " +
+                    "Streamed SOG prefers GPU radix; otherwise it uses native CPU workers when available or cooperative " +
+                    "main-thread sorting. Close and reopen streams after changing this option: the backend and its " +
+                    "workspace are chosen at open. Enable Show Debug Log to see the active stream backend and fallback reason.",
                     MessageType.Info);
             }
 
@@ -99,14 +101,39 @@ namespace Gsplat.Editor
             EditorGUILayout.PropertyField(m_gsplatSettings.FindProperty(nameof(GsplatSettings.ShowImportErrors)));
             EditorGUILayout.PropertyField(m_gsplatSettings.FindProperty(nameof(GsplatSettings.ShowDebugLog)));
 
+            // Apply ordinary changes first. Applying T through that branch would invalidate global
+            // order buffers on every quality edit, including for scenes containing only static splats.
+            if (m_gsplatSettings.ApplyModifiedProperties())
+                GsplatSorter.Instance.MarkGlobalBuffersDirty();
+
+            EditorGUILayout.Space();
+            EditorGUILayout.LabelField("Streamed SOG", EditorStyles.boldLabel);
+            DrawPositiveStreamedInt(nameof(GsplatSettings.StreamedLodTargetSplats), "Streamed LOD Target Splats",
+                GsplatSettings.DefaultStreamedLodTargetSplats);
+            DrawPositiveStreamedInt(nameof(GsplatSettings.StreamedCpuBudgetMiB), "Streamed CPU Budget (MiB)",
+                GsplatSettings.DefaultStreamedCpuBudgetMiB);
+            DrawPositiveStreamedInt(nameof(GsplatSettings.StreamedGpuBudgetMiB), "Streamed GPU Budget (MiB)",
+                GsplatSettings.DefaultStreamedGpuBudgetMiB);
+            GsplatStreamProgressGUI.DrawLimits(m_gsplatSettings.FindProperty(
+                nameof(GsplatSettings.StreamedCpuBudgetMiB)).intValue);
+            m_gsplatSettings.ApplyModifiedProperties();
+
             EditorGUILayout.Space();
             GUILayout.BeginHorizontal();
             GUILayout.FlexibleSpace();
             if (GUILayout.Button("Reset", GUILayout.Width(60)))
                 ResetToDefaults();
             GUILayout.EndHorizontal();
-            if (m_gsplatSettings.ApplyModifiedProperties())
-                GsplatSorter.Instance.MarkGlobalBuffersDirty();
+        }
+
+        void DrawPositiveStreamedInt(string propertyName, string label, int fallback)
+        {
+            var property = m_gsplatSettings.FindProperty(propertyName);
+            EditorGUI.BeginChangeCheck();
+            int edited = EditorGUILayout.DelayedIntField(new GUIContent(label, property.tooltip), property.intValue);
+            if (!EditorGUI.EndChangeCheck()) return;
+            if (edited <= 0) Debug.LogWarning($"{label} must be positive; using {fallback}.");
+            property.intValue = edited > 0 ? edited : fallback;
         }
 
         void ResetToDefaults()
@@ -120,8 +147,8 @@ namespace Gsplat.Editor
         [SettingsProvider]
         public static SettingsProvider CreateGsplatSettingsProvider()
         {
-            var provider = new GsplatSettingsProvider("Project/Gsplat");
-            return provider;
+            return new GsplatSettingsProvider("Project/Gsplat",
+                keywords: new[] { "Gsplat", "Streamed SOG", "LOD", "Target Splats", "CPU", "GPU", "Budget", "MiB" });
         }
     }
 }

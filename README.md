@@ -37,6 +37,7 @@ UnitySplats is a Unity implementation maintained by ARLOOPA. It is not an offici
 | unpacked SOG `meta.json` | Yes | Yes | Requires the complete SOG directory |
 | `.spz` | Yes | Yes | SPZ v1-v4, SH degrees 0-4 |
 | `.glb` | Yes | Yes | Requires `KHR_gaussian_splatting`; select the UnitySplats importer per file |
+| Streamed SOG `lod-meta.json` (Experimental) | Yes | Yes | LOD manifest v1 with unpacked SOG v1/v2 shards; ZIP is Editor input only |
 
 The importer's `Auto` coordinate mode uses glTF's LUF frame for GLB and the common 3DGS/OpenGL RUB frame for PLY, SOG, and SPZ, converting the data to Unity RUF.
 
@@ -55,6 +56,19 @@ UnitySplats chooses the fastest compatible sorting and rendering path at runtime
 | Web | WebGL 2 | Main-thread CPU sort and portable sampled-texture draw path |
 | Web | WebGPU | Optional native-worker CPU sort and CPU sort optimization; main-thread fallback; splat textures with an order buffer |
 
+**Streamed LOD (Experimental)** has a narrower support matrix than ordinary splats. This is early support: APIs, file formats for baked output, and platform coverage may change. It requires **URP RenderGraph**, the **Gsplat URP Feature** on the renderer used by each drawing camera, and structured vertex buffers.
+
+| Streamed SOG target | Sort and validation scope |
+| --- | --- |
+| Windows, Direct3D 12 | GPU radix where available; CPU fallback otherwise. |
+| Windows, Direct3D 11 | Asynchronous CPU sort; GPU instanced draw. |
+| Desktop Vulkan | GPU radix where available; CPU fallback otherwise. Verified in the Vulkan Editor; not a standalone Vulkan platform test. |
+| WebGPU | Prefers available GPU radix. Otherwise optional native CPU workers or frame-sliced CPU, with bounded HTTP(S) downloads, vertex storage buffers and async GPU readback. Chrome WebGPU was tested; support is capability-dependent. |
+
+The explicitly enabled native APIs are Direct3D 11, Direct3D 12, Vulkan, and Metal. Metal on macOS/iOS is adapted in code but has not been verified on-device for streaming. Web players require WebGPU; OpenGL Core, OpenGL ES, and WebGL 2 do not use the streamed path. On an enabled API, opening a stream checks compute and shader model 4.5, instancing, vertex storage bindings and buffer size, and a usable fence or async readback. These checks are not part of per-frame selection, sorting, or drawing. GPU radix is optional; devices without compatible wave kernels can still use CPU sorting and GPU drawing.
+
+The streamed scheduler is designed independently of the render pipeline, but only its URP RenderGraph integration is implemented. Built-in, HDRP, and URP Compatibility Mode still support ordinary splats; they do not draw streamed splats today. **Streamed LOD does not currently support XR stereo.** See [current limitations](./Documentation~/streamed-lod-design.md#current-limitations).
+
 The OpenGL ES path uses RGBA8 byte-packed and floating-point sampled textures instead of vertex-stage storage buffers. This avoids driver failures seen when some mobile GPUs report SSBO support but reject Unity's generated `BufferBlock` bindings. OpenGL ES 3.1 is the minimum supported Android OpenGL version.
 
 Maintainer testing has covered multiple Android and Apple devices using OpenGL ES, Vulkan, and Metal, including Samsung and HONOR Android hardware and Meta Quest 3 and Meta Quest 3S headsets. Samsung and HONOR devices were also used to validate the GLES compatibility path. Device drivers still vary, so a listed API is a supported target rather than a guarantee for every GPU/OS combination. Hardware reports are welcome through GitHub Issues.
@@ -63,7 +77,7 @@ The WebGL 2 path does not create compute or structured graphics buffers. It stor
 
 ### WebGPU and native CPU sorting
 
-On Unity 6000+, enable WebGPU and native C/C++ multithreading in Player Settings, then enable **Native Web Sorting > Enable Native Web Sort** in `Project Settings > Gsplat` (off by default). The sorter is capped by the precreated workers actually supplied by Unity. Enable **Show Debug Log** before native-pool initialization to log the actual worker count; enabling it after initialization does not replay that one-time message. The internal request cap does not imply that many workers are available and does not increase Unity's worker allocation. Confirm `Native WebGPU radix sorting active` in the player log. This uses CPU workers, not subgroup-dependent GPU sorting; CPU-skinned models retain the main-thread fallback.
+On Unity 6000+, enable WebGPU and native C/C++ multithreading in Player Settings, then enable **Native Web Sorting > Enable Native Web Sort** in `Project Settings > Gsplat` (off by default). The sorter is capped by the precreated workers actually supplied by Unity. Enable **Show Debug Log** before native-pool initialization to log the actual worker count; enabling it after initialization does not replay that one-time message. The internal request cap does not imply that many workers are available and does not increase Unity's worker allocation. For an ordinary renderer, confirm `Native WebGPU radix sorting active` in the player log. This uses CPU workers, not subgroup-dependent GPU sorting; CPU-skinned models retain the main-thread fallback.
 
 Serve the player page over HTTPS (localhost is fine for development), and set the following HTTP response headers on the player page and worker script responses. COEP is a choice between two options; `credentialless` is shown below. If you choose `require-corp`, simply replace the corresponding line.
 
@@ -73,6 +87,8 @@ Cross-Origin-Embedder-Policy: credentialless
 ```
 
 The page must be cross-origin isolated (`crossOriginIsolated === true`); cross-origin resources must also satisfy COEP through appropriate CORS or CORP responses. Missing native capabilities select main-thread sorting after the player starts. A threaded player that cannot start without shared memory needs a separate non-threaded build/loader fallback. Workers persist until the page closes. Their allocation is determined by the player build/runtime, not a public Gsplat worker-count setting; rebuild/reload as appropriate when that allocation changes.
+
+**Streamed SOG on WebGPU** uses the same project switch and real worker pool. GPU radix still takes priority when supported. Otherwise, an eligible player with **Enable Native Web Sort** on sorts each stream's entire active LOD cut on CPU workers; an already running player without those capabilities uses cooperative CPU sorting across frames. A stream checks the switch when it opens, so await its close before reopening to apply an edit. With **Show Debug Log**, check the stream's `sortBackend=WebNativeCpu` and `nativeWorkers`; `WebCooperativeCpu` is the main-thread fallback. The worker pool's startup message alone does not identify a stream's backend. This does not change ordinary rendering or add WebGL 2 streaming. See [streamed memory limits](./Documentation~/streamed-lod-budget.md).
 
 ### CPU sort optimization
 
@@ -84,7 +100,7 @@ Desktop CPU paths use a managed background task. Web requires **Enable Native We
 
 The previous completed order stays drawable while the next job runs. Completed results are collected and uploaded before replacement work starts in the same CPU tick, so the output storage is not overwritten before upload. Unchanged inputs do not resubmit. Refresh depends on sorting time and the CPU tick, without an extra collect-only frame or upload budget. The managed hybrid sorter keeps input-ordinal depth keys and two reusable ID buffers; no separate CPU publication copy is needed. Small exact ranges use stable insertion sort, and equal-key ranges retain input order without radix passes. Both managed and native hybrid sorting preserve equal-key input order and reuse bucket counts as scatter offsets in place. Culling margins, leaf size and bucket width are internal implementation choices.
 
-On WebGPU, CPU draw order uses a **StructuredBuffer**, while splat data remains in sampled textures. Only the visible order prefix is uploaded, directly from native output when available. This storage choice is automatic, including when both feature switches are off. WebGPU devices that report no vertex-stage storage buffers (for example in WebGPU compatibility mode) keep the RGBA8 order texture instead, and so does WebGL, which uploads its full payload. Builds for other graphics APIs strip the WebGPU-only `GSPLAT_ORDER_BUFFER` shader variants, so their shader variant count is unchanged.
+On WebGPU, CPU draw order uses a **StructuredBuffer**, while splat data remains in sampled textures. Only the visible order prefix is uploaded, directly from native output when available. This storage choice is automatic, including when both feature switches are off. WebGPU devices that report no vertex-stage storage buffers (for example in WebGPU compatibility mode) keep the RGBA8 order texture instead, and so does WebGL, which uploads its full payload. For ordinary splats, builds for other graphics APIs strip the WebGPU-only `GSPLAT_ORDER_BUFFER` shader variants, so their shader variant count is unchanged.
 
 Each renderer still has one preferred-camera order. Enabled cameras are checked before CPU drawing; camera gathers and SRP callbacks also observe cameras that may consume the shared order, including cameras without the sorting Feature. This is conservative: a camera need not ultimately draw the renderer to be counted. Layer-incompatible, Preview and relighting-proxy cameras are excluded. Multiple compatible cameras observed in the current or previous frame disable frustum culling. On that transition, an old culled job is drained and all original source IDs are uploaded before asynchronous sorting resumes. A newly observed manual camera takes effect at the next CPU tick. Culling can resume with one observed compatible viewpoint; separate per-camera orders are not created.
 
@@ -187,7 +203,7 @@ The UnitySplats source archive does not bundle Unity.WebP. Unity only accepts Gi
 ## Render-pipeline setup
 
 - **Built-in Render Pipeline:** no additional render feature is required.
-- **URP:** open the active Universal Renderer Data asset and add `Gsplat URP Feature`. Unity 6 RenderGraph and compatibility mode are both supported.
+- **URP:** open the active Universal Renderer Data asset and add `Gsplat URP Feature`. Ordinary splats support Unity 6 RenderGraph and Compatibility Mode; Streamed SOG requires RenderGraph.
 - **HDRP:** add a Custom Pass Volume and a `Gsplat HDRP Pass` at the `Before Transparent` injection point.
 
 For maximum performance, prefer Vulkan on Android and Vulkan or Direct3D 12 on Windows. Direct3D 11 and OpenGL automatically select the portable CPU sorter. If Android uses OpenGL, require OpenGL ES 3.1 in Player Settings.
@@ -202,7 +218,7 @@ For maximum performance, prefer Vulkan on Android and Vulkan or Direct3D 12 on W
 
 You can also create a GameObject manually, add a `Gsplat Renderer` component, and assign the imported asset to its `Gsplat Asset` field.
 
-In the Scene view, click anywhere inside a splat's transformed asset bounds to select its GameObject; a collider is not required. Unity's normal Shift/Ctrl selection modifiers continue to work. Selecting several `GsplatRenderer` GameObjects enables multi-object editing for their shared inspector properties and can fit all attached `BoxCollider` components in one action.
+In Scene View, the ordinary and streamed renderers can be selected through their transformed bounds without a collider. Unity owns depth-tested picking, normal selection modifiers, and visibility and stage filtering. The inspector can fit an existing collider to the full local bounds; it never adds a collider. An Inspector redraw auto-fits a default box only the first time it sees that collider in Edit Mode. Use **Fit Box Collider to Splat Bounds** to fit explicitly, including after Undo or Reset. Ordinary renderer multi-selection can fit all eligible boxes together.
 
 When two or more Spark renderers overlap, leave **Enable Cross-Renderer Sorting** enabled in `Project Settings > Gsplat`. On supported Vulkan, Direct3D 12, and Metal devices this creates one shared per-splat depth order, preventing whole captures from switching in front of one another as the camera moves. The portable CPU sorter used by OpenGL, WebGL, Direct3D 11, and unsupported GPU configurations retains separate draw calls and cannot provide the true merged order.
 
@@ -224,6 +240,43 @@ The opacity texture belongs to one renderer, so selecting Volume mode temporaril
 ### Unpacked SOG
 
 Select the SOG `meta.json`, then choose `Assets > UnitySplats > Import unpacked SOG (Spark)`. Keep all referenced files beside the metadata.
+
+### Streamed SOG LOD (Experimental)
+
+The scheduler reuses selection scratch space and unchanged coverage transactions within a session. Camera turns still start selection from the full coarse floor. Existing page priorities, fairness and coverage guarantees apply.
+
+Raw StreamingAssets, URL and Local Path can resume complete decoded shards across interleaved reads. Published streams can resume verified blocks. The shared CPU budget pays for this temporary storage. Only runnable demand keeps inputs eligible, and page residency is independent. Expand **Memory** on an active renderer to check the current configuration. See [ownership and scheduling](./Documentation~/streamed-lod-design.md#switching-inputs) and [budget tuning](./Documentation~/streamed-lod-budget.md#checking-the-current-layout).
+
+**Interleaved Raw reads.** StreamingAssets, URL and Local Path sources use bounded reordering by default. Add `GSPLAT_LOD_DISABLE_RAW_REORDERING` to the active target's Scripting Define Symbols to restore the original order. The switch leaves input reuse enabled. Bounded reordering can reduce repeated WebP work during coarse coverage and refinement. Some turns can take longer. Compare the same camera route with **Show Debug Log** enabled before opening the stream. See [how to compare read order](./Documentation~/streamed-lod-design.md#bounded-raw-read-order).
+
+Web players use the browser's default HTTP cache policy. Use versioned resource paths for immutable releases, or validators and revalidation for files updated in place. Reopen to switch versions. See [profiling streamed loads](./Documentation~/streamed-lod-design.md#profiling-streamed-loads) to distinguish network traffic from repeated decoding.
+
+If an exporter defaults to SOG v3, select SOG v2 for the shards. For example, with [SplatTransform v3.13.1](https://github.com/playcanvas/splat-transform/blob/v3.13.1/README.md#sog-compression-options) and two prepared PLY levels:
+
+```sh
+npx --yes --package=@playcanvas/splat-transform@3.13.1 splat-transform --sog-version 2 lod0.ply -l 0 lod1.ply -l 1 output/lod-meta.json
+```
+
+Use a fresh output directory. Check the referenced shard `meta.json` headers as well as the root `lod-meta.json`: the root can still be v1 when it references unsupported v3 shards. Optional `environment` data is not drawn; coverage reports describe the LOD tree only.
+
+For an unpacked SOG v1 or v2 dataset (SH0 to SH3) with an LOD manifest, or a published Streamed SOG asset, use **Gaussian Splat Stream Renderer** (`GsplatStreamRenderer`) with URP RenderGraph. This is separate from importing an entire SOG as an ordinary Spark asset. In **Project Settings > Gsplat > Streamed SOG**, the default quality target is **4,000,000 splats**. Set **Streamed CPU Budget (MiB)** (default **352**) and **Streamed GPU Budget (MiB)** (default **256**) independently. All streamed sessions within a Play Mode or Player instance share one account; Edit Mode previews use the same configured limits in a separate account. Budget edits take effect after streams in the affected domain close and retire; existing pools are not resized.
+
+Select a `.sogstream` descriptor to inspect its SH degree, source coordinates, Unity local bounds and LOD breakdown. The total includes all representations. Each row lists splats, share of the total, contributing leaves and distinct shards. Reimport older descriptors once if the summary is missing. No rebake is required.
+
+The streamed renderer exposes two per-instance draw controls in the Inspector and through C#. Changes apply on the next appearance update without reopening the source.
+
+- **Splat Downscale Factor** (`SplatDownscaleFactor`, default 0) shrinks projected splats. A value of 0.2 keeps 80% of the linear size. Higher values can reveal gaps. The sorted point count stays the same.
+- **SH Degree** (`SHDegree`, default 3) limits directional color to the lower of the requested and stored degrees. Set 0 for DC only. The Inspector limits the slider to the known source degree and shows 0–3 until it is known. The [draw controls](./Documentation~/streamed-lod-design.md#draw-controls) leave downloads, resident memory and published files unchanged.
+
+Streaming and baking share the SOG v2 page encoder. For pages with at least 256 valid points it uses temporary byte tables for scale and DC color. Existing published blocks remain compatible.
+
+On native targets, streamed URI requests use UnityWebRequest and dispatch CPU preparation to a worker. WebGPU uses bounded browser Fetch, incremental WebP decoding and a [shared 1 ms preparation budget](./Documentation~/streamed-lod-budget.md#shared-preparation-time) for packing, hashing and page copies. Local Path keeps filesystem reads and preparation on a worker. Editor Asset opens still verify the complete source fingerprint, with up to four images in flight when CPU memory permits. See the [scheduling walkthrough and platform differences](./Documentation~/streamed-lod-design.md#the-scheduler-from-manifest-to-draw).
+
+Streamed LOD prefers `GpuRadix` when the required kernels are available. The CPU fallback uses `ThreadedCpu` on non-Web targets, including supported mobile devices. Web players use `WebNativeCpu` when native workers are enabled and available, or `WebCooperativeCpu` to sort across main-thread updates. All three CPU paths share range validation. See [publication and profiling](./Documentation~/streamed-lod-design.md#sorting-and-publication-ownership) for fallback paths and markers.
+
+Creating a Streamed SOG descriptor does not bake it. To embed it in the Player, select the source `.sogstream`, enable **Embed in StreamingAssets**, and click **Bake & Publish**. The Editor reports progress and allows cancellation before publication commits. Keep the descriptor and its `.meta` together; they hold the lightweight publication reference. Deployment files are under `Assets/StreamingAssets/UnitySplats`; transaction data in `Library/UnitySplats` is local and should not be committed.
+
+The source Inspector shows **Deployment** status and the expected catalog path. **Locate Output** highlights the folder in Project. To unpublish, click **Unpublish & Remove Output...** and confirm the folder shown. Unity moves only verified active and retired output for that descriptor to Trash; the raw source, descriptor, and scene references stay in place. Unknown, modified, or in-use output is not moved. Disabling **Embed in StreamingAssets** does not remove output. A build referencing the unpublished Stream Asset still fails until it is republished or the reference is changed; local builds and CI use the same checks. Unity copies embedded output from StreamingAssets even if no scene uses the streamed component. Unused output still adds to the build and is still validated. Unpublish it explicitly if it should not ship. After rebaking changed source data, use **Tools > UnitySplats > Streamed SOG Cleanup** to remove retired generations before building while keeping the active one. If the Editor was interrupted during an unverified bake, use **Isolate interrupted bake** in that window before retrying. CI needs the original source and its Unity metadata for source fingerprint checks.
 
 ## Runtime loading
 
@@ -277,6 +330,8 @@ These methods update Unity GPU buffers and must run on the main thread. Compute 
 - GLB primitives must declare `KHR_gaussian_splatting` and the required accessors. UnitySplats also recognizes the legacy logarithmic scale encoding written by `splat-transform` 2.6.0 and older. Scene graphs that instance splat meshes with several node transforms are not flattened into one asset.
 ## XR support
 
+The table below applies only to ordinary splats. **Streamed LOD does not currently support XR.**
+
 | XR render mode | Built-in | URP | HDRP |
 | --- | --- | --- | --- |
 | Multi-pass | Yes | Yes | No |
@@ -285,6 +340,8 @@ These methods update Unity GPU buffers and must run on the main thread. Compute 
 ## Documentation
 
 - [Implementation Details](./Documentation~/Implementation%20Details.md)
+- [Streamed SOG LOD design and implementation (Experimental)](./Documentation~/streamed-lod-design.md)
+- [Streamed SOG quality and memory](./Documentation~/streamed-lod-budget.md)
 - [Changelog](./CHANGELOG.md)
 - [Third Party Notices](./Third%20Party%20Notices.md)
 

@@ -254,28 +254,10 @@ namespace Gsplat.Tests
             Assert.That(progress.CommittedLods[0].CoveredLeaves, Is.EqualTo(1));
         }
 
-        static void WriteRaw(string path)
-        {
-            string dir = Path.GetFullPath(path);
-            Directory.CreateDirectory(Path.Combine(dir, "shard"));
-            var book = string.Join(",", System.Linq.Enumerable.Repeat("0", 256));
-            File.WriteAllBytes(Path.Combine(dir, "shard", "core.webp"),
-                Convert.FromBase64String("UklGRhoAAABXRUJQVlA4TA4AAAAvAAAAAAcQEf0PRET/Aw=="));
-            File.WriteAllBytes(Path.Combine(dir, "shard", "quat.webp"),
-                Convert.FromBase64String("UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAEAdQwAIWsPyBiOh/AAA="));
-            File.WriteAllText(Path.Combine(dir, "shard", "meta.json"),
-                "{\"version\":2,\"count\":1,\"means\":{\"mins\":[0,0,-1],\"maxs\":[0,0,-1],\"files\":[\"core.webp\",\"core.webp\"]}," +
-                "\"scales\":{\"codebook\":[" + book + "],\"files\":[\"core.webp\"]},\"quats\":{\"files\":[\"quat.webp\"]}," +
-                "\"sh0\":{\"codebook\":[" + book + "],\"files\":[\"core.webp\"]}}");
-            File.WriteAllText(Path.Combine(dir, "lod-meta.json"),
-                "{\"lodLevels\":1,\"filenames\":[\"shard/meta.json\"],\"tree\":{\"bound\":{\"min\":[-1,-1,-2],\"max\":[1,1,-1]}," +
-                "\"lods\":{\"0\":{\"file\":0,\"count\":1}}}}");
-        }
-
         void CreateFixtureAndOwner()
         {
             m_fixture = "Assets/__GsplatProgress_" + Guid.NewGuid().ToString("N");
-            WriteRaw(m_fixture);
+            StreamP3AssetEditorTests.WriteRaw(m_fixture);
             foreach (var camera in Camera.allCameras)
             {
                 m_masks.Add((camera, camera.cullingMask));
