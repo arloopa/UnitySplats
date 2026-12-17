@@ -62,5 +62,45 @@ namespace Gsplat.Tests
             Assert.That(spans.Select(x => x.Start), Is.EqualTo(new[] { 4090, 0, 0 }));
             Assert.That(spans.Select(x => x.Count), Is.EqualTo(new[] { 6, 4096, 8 }));
         }
+
+        [Test]
+        public void OptionalPackedCacheYieldsOnlyToAnAdmissibleMandatoryBudget()
+        {
+            var budget = new StreamBudget(100, 50);
+            Assert.That(budget.TryReserve(60, 10, out var existing), Is.True);
+            int dropped = 0;
+            Assert.That(budget.TryReserveOptionalCpu(25, () => ++dropped, out var cache), Is.True);
+
+            Assert.That(budget.TryReserve(45, 0, out _), Is.False);
+            Assert.That(budget.TryReserve(30, 41, out _), Is.False);
+            Assert.That(dropped, Is.Zero);
+            Assert.That(budget.TryReserve(35, 40, out var incoming), Is.True);
+            Assert.That(dropped, Is.EqualTo(1));
+            cache.Dispose();
+            Assert.That(budget.CpuUsed, Is.EqualTo(95));
+            existing.Dispose();
+            incoming.Dispose();
+            Assert.That(budget.CpuUsed, Is.Zero);
+            Assert.That(budget.GpuUsed, Is.Zero);
+        }
+
+        [Test]
+        public void FailedAdmissionDoesNotClaimPartialBudgetAcrossSessions()
+        {
+            var budget = new StreamBudget(100, 50);
+            Assert.That(budget.TryReserve(60, 10, out var first), Is.True);
+            Assert.That(budget.TryReserve(20, 41, out _), Is.False);
+            Assert.That(budget.TryReserve(41, 20, out _), Is.False);
+            Assert.That(budget.CpuUsed, Is.EqualTo(60));
+            Assert.That(budget.GpuUsed, Is.EqualTo(10));
+            Assert.That(budget.TryReserve(30, 40, out var second), Is.True);
+            first.Dispose();
+            first.Dispose();
+            Assert.That(budget.CpuUsed, Is.EqualTo(30));
+            Assert.That(budget.GpuUsed, Is.EqualTo(40));
+            second.Dispose();
+            Assert.That(budget.CpuUsed, Is.Zero);
+            Assert.That(budget.GpuUsed, Is.Zero);
+        }
     }
 }

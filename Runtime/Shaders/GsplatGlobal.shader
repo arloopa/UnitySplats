@@ -112,11 +112,15 @@ Shader "Gsplat/Global"
                     return o;
 
                 #ifndef SH_BANDS_0
-                // center.modelView is already computed by InitGlobalSplatData → InitCenter.
-                float3 dir = normalize(mul(center.view, (float3x3)center.modelView));
-                float3 sh[SH_COEFFS];
-                InitGlobalSH(source, sh);
-                color.rgb += EvalSH(sh, dir, (int)_RendererParams[source.rendererId].shDegree);
+                int degree = (int)_RendererParams[source.rendererId].shDegree;
+                if (degree > 0)
+                {
+                    // center.modelView is already computed by InitGlobalSplatData → InitCenter.
+                    float3 dir = normalize(mul(center.view, (float3x3)center.modelView));
+                    float3 sh[SH_COEFFS];
+                    InitGlobalSH(source, degree, sh);
+                    color.rgb += EvalSH(sh, dir, degree);
+                }
                 #endif
 
                 ClipCorner(corner, color.a);

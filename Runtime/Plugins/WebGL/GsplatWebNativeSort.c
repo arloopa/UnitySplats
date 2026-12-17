@@ -39,11 +39,18 @@ enum {
     GS_CANCELLED = 4,
     GS_INVALID = 5
 };
+typedef struct gs_stream_span {
+    const float *centers;   // pointer to the first requested point, not the physical slot base
+    uint32_t physical_start, count, end;
+} gs_stream_span;
+
 typedef struct gs_sort {
     uint32_t *keys[2], *ids[2];
     uint32_t capacity, count, center_count;
     const float *centers;
     const uint32_t *selection;
+    const gs_stream_span *spans;
+    uint32_t span_count;
     float row[4];
     uint32_t histogram[GS_MAX_WORKERS][GS_RADIX];
     uint32_t offsets[GS_MAX_WORKERS][GS_RADIX];
@@ -236,20 +243,47 @@ static void gs_process_buckets(gs_sort *s, int worker) {
     }
 }
 
+static void gs_gather_stream_keys(gs_sort *s, uint32_t begin, uint32_t end) {
+    if (begin == end || atomic_load(&s->cancel)) return;
+    // Workers own disjoint dense output partitions. Find the first borrowed span by its
+    // prefix once, then walk contiguous centers; do not gather full physical pages or padding.
+    uint32_t lo = 0, hi = s->span_count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (s->spans[mid].end <= begin) lo = mid + 1;
+        else hi = mid;
+    }
+    for (uint32_t i = begin; i < end; ++lo) {
+        const gs_stream_span *span = &s->spans[lo];
+        uint32_t offset = i - (span->end - span->count);
+        uint32_t stop = end < span->end ? end : span->end;
+        const float *p = span->centers + (size_t)offset * 3;
+        for (; i < stop; ++i, ++offset, p += 3) {
+            if ((i & 16383u) == 0 && atomic_load(&s->cancel)) return;
+            s->ids[0][i] = span->physical_start + offset;
+            float depth = s->row[0] * p[0] + s->row[1] * p[1] + s->row[2] * p[2] + s->row[3];
+            s->keys[0][i] = gs_depth_key(depth);
+        }
+    }
+}
+
 static void gs_process(gs_sort *s, int worker) {
     uint32_t begin = (uint32_t)((uint64_t)s->count * worker / gs_workers);
     uint32_t end = (uint32_t)((uint64_t)s->count * (worker + 1) / gs_workers);
-    for (uint32_t i = begin; i < end; ++i) {
-        if ((i & 16383u) == 0 && atomic_load(&s->cancel)) break;
-        uint32_t id = s->selection ? s->selection[i] : i;
-        s->ids[0][i] = id;
-        if (id >= s->center_count) {
-            atomic_store(&s->invalid, 1);
-            continue;
+    if (s->spans) gs_gather_stream_keys(s, begin, end);
+    else {
+        for (uint32_t i = begin; i < end; ++i) {
+            if ((i & 16383u) == 0 && atomic_load(&s->cancel)) break;
+            uint32_t id = s->selection ? s->selection[i] : i;
+            s->ids[0][i] = id;
+            if (id >= s->center_count) {
+                atomic_store(&s->invalid, 1);
+                continue;
+            }
+            const float *p = s->centers + (size_t)id * 3;
+            float depth = s->row[0] * p[0] + s->row[1] * p[1] + s->row[2] * p[2] + s->row[3];
+            s->keys[0][i] = gs_depth_key(depth);
         }
-        const float *p = s->centers + (size_t)id * 3;
-        float depth = s->row[0] * p[0] + s->row[1] * p[1] + s->row[2] * p[2] + s->row[3];
-        s->keys[0][i] = gs_depth_key(depth);
     }
     // Every participant must cross the same barriers, even for empty partitions or cancellation.
     // A worker returning independently from a radix pass would leave its peers blocked forever.
@@ -301,13 +335,20 @@ static void gs_process(gs_sort *s, int worker) {
 }
 // FIFO across resources prevents an always-dirty renderer starving others.
 static void gs_dispatch(void) {
-    if (gs_active || !gs_head) return;
-    gs_active = gs_head;
-    gs_head = gs_head->next;
-    if (!gs_head) {
-        gs_tail = NULL;
+    if (gs_active) return;
+    while (gs_head && !gs_active) {
+        gs_sort *next = gs_head;
+        gs_head = next->next;
+        if (!gs_head) gs_tail = NULL;
+        next->next = NULL;
+        // A nonblocking caller can mark a queued request canceled without taking this lock.
+        // Do not send that input through the worker barrier or read its slots after this store.
+        if (atomic_load(&next->cancel))
+            atomic_store_explicit(&next->status, GS_CANCELLED, memory_order_release);
+        else
+            gs_active = next;
     }
-    gs_active->next = NULL;
+    if (!gs_active) return;
     gs_remaining = gs_workers;
     if (gs_active->timing_enabled) {
         gs_active->started_at = gs_now();
@@ -358,39 +399,36 @@ GS_EXPORT int GsplatWebSort_Initialize(int requested) {
     }
     return gs_workers;
 }
-// Queued work is removed; running work cancels at cooperative phase boundaries. No timeout may
-// release the context or unpin its inputs while any worker can still access them.
+// Under gs_mutex only. Removing a queued context proves no worker borrowed it.
+static void gs_cancel_queued(gs_sort *s) {
+    if (atomic_load(&s->status) != GS_QUEUED) return;
+    gs_sort *previous = NULL, *item = gs_head;
+    while (item && item != s) {
+        previous = item;
+        item = item->next;
+    }
+    if (!item) return;
+    if (previous) previous->next = item->next;
+    else gs_head = item->next;
+    if (gs_tail == item) gs_tail = previous;
+    item->next = NULL;
+    atomic_store_explicit(&s->status, GS_CANCELLED, memory_order_release);
+    pthread_cond_broadcast(&gs_done);
+}
+
+// Ordinary callers retain the existing drain contract. Streamed Unity players use only the
+// nonblocking request and terminal status below, including at close/rebind.
 GS_EXPORT void GsplatWebSort_CancelAndWait(gs_sort *s) {
     if (!s) return;
     pthread_mutex_lock(&gs_mutex);
     atomic_store(&s->cancel, 1);
-    if (atomic_load(&s->status) == GS_QUEUED) {
-        gs_sort *previous = NULL, *item = gs_head;
-        while (item && item != s) {
-            previous = item;
-            item = item->next;
-        }
-        if (item) {
-            if (previous) {
-                previous->next = item->next;
-            } else {
-                gs_head = item->next;
-            }
-            if (gs_tail == item) {
-                gs_tail = previous;
-            }
-            item->next = NULL;
-        }
-        atomic_store(&s->status, GS_CANCELLED);
-    }
+    gs_cancel_queued(s);
     while (gs_active == s) {
         pthread_cond_wait(&gs_done, &gs_mutex);
     }
     pthread_mutex_unlock(&gs_mutex);
 }
-GS_EXPORT void GsplatWebSort_Destroy(gs_sort *s) {
-    if (!s) return;
-    GsplatWebSort_CancelAndWait(s);
+static void gs_free_context(gs_sort *s) {
     for (int i = 0; i < 2; ++i) {
         free(s->keys[i]);
         free(s->ids[i]);
@@ -400,6 +438,37 @@ GS_EXPORT void GsplatWebSort_Destroy(gs_sort *s) {
     }
     free(s);
 }
+
+GS_EXPORT void GsplatWebSort_Destroy(gs_sort *s) {
+    if (!s) return;
+    GsplatWebSort_CancelAndWait(s);
+    gs_free_context(s);
+}
+
+// Stream ABI is separate so ordinary callers and old tests keep their v2 contract.
+GS_EXPORT uint32_t GsplatWebStreamSort_ContextBytes(void) { return (uint32_t)sizeof(gs_sort); }
+GS_EXPORT uint32_t GsplatWebStreamSort_SpanBytes(void) { return (uint32_t)sizeof(gs_stream_span); }
+
+GS_EXPORT int GsplatWebStreamSort_TryDestroy(gs_sort *s) {
+    if (!s) return 1;
+    int state = atomic_load_explicit(&s->status, memory_order_acquire);
+    if (state == GS_QUEUED || state == GS_RUNNING) return 0;
+    // Terminal publication follows the last worker's final access. There is no lock or join
+    // on this call; attempting it while active cannot free either the context or the spans.
+    gs_free_context(s);
+    return 1;
+}
+
+GS_EXPORT void GsplatWebStreamSort_Cancel(gs_sort *s) {
+    if (!s) return;
+    atomic_store(&s->cancel, 1);
+    // Remove an unstarted request if we can observe it immediately; otherwise the shared
+    // FIFO sees the marker at dispatch or the worker sees it at a radix phase boundary.
+    if (pthread_mutex_trylock(&gs_mutex) != 0) return;
+    gs_cancel_queued(s);
+    pthread_mutex_unlock(&gs_mutex);
+}
+
 GS_EXPORT gs_sort *GsplatWebSort_Create(uint32_t capacity) {
     if (!gs_workers || !capacity || capacity > SIZE_MAX / sizeof(uint32_t)) return NULL;
     gs_sort *s = calloc(1, sizeof(gs_sort));
@@ -413,12 +482,54 @@ GS_EXPORT gs_sort *GsplatWebSort_Create(uint32_t capacity) {
         // Upload covers the full texture capacity, including unused padding slots.
         s->ids[i] = calloc(capacity, sizeof(uint32_t));
         if (!s->keys[i] || !s->ids[i]) {
-            GsplatWebSort_Destroy(s);
+            gs_free_context(s); // The incomplete context has never been queued.
             return NULL;
         }
     }
     return s;
 }
+// Return 0 only for temporary queue-lock contention, -1 for malformed inputs or a
+// double submission, and 1 once the borrowed descriptors are on the shared FIFO.
+GS_EXPORT int GsplatWebStreamSort_TryStart(gs_sort *s, const gs_stream_span *spans,
+    uint32_t span_count, uint32_t count, float a, float b, float c, float d) {
+    if (!s || !spans || !span_count || !count || count > s->capacity || span_count > count) return -1;
+    uint32_t end = 0;
+    for (uint32_t i = 0; i < span_count; ++i) {
+        const gs_stream_span *span = &spans[i];
+        if (!span->centers || !span->count || span->count > count - end ||
+                span->end != end + span->count || span->physical_start > UINT32_MAX - (span->count - 1))
+            return -1;
+        end = span->end;
+    }
+    if (end != count) return -1;
+    if (pthread_mutex_trylock(&gs_mutex) != 0) return 0;
+    int state = atomic_load(&s->status);
+    if (state == GS_QUEUED || state == GS_RUNNING) {
+        pthread_mutex_unlock(&gs_mutex);
+        return -1;
+    }
+    s->hybrid_mode = 0;
+    s->centers = NULL;
+    s->selection = NULL;
+    s->spans = spans;
+    s->span_count = span_count;
+    s->center_count = 0;
+    s->count = count;
+    s->row[0] = a; s->row[1] = b; s->row[2] = c; s->row[3] = d;
+    atomic_store(&s->cancel, 0);
+    atomic_store(&s->invalid, 0);
+    s->stop = 0;
+    s->next = NULL;
+    if (s->timing_enabled) s->queued_at = gs_now();
+    atomic_store(&s->status, GS_QUEUED);
+    if (gs_tail) gs_tail->next = s;
+    else gs_head = s;
+    gs_tail = s;
+    gs_dispatch();
+    pthread_mutex_unlock(&gs_mutex);
+    return 1;
+}
+
 GS_EXPORT int GsplatWebSort_Start(gs_sort *s, const float *centers, uint32_t center_count,
     const uint32_t *selection, uint32_t count, float m20, float m21, float m22, float m23) {
     if (!s || !centers || !count || count > s->capacity || (!selection && count > center_count)) return 0;
@@ -432,6 +543,8 @@ GS_EXPORT int GsplatWebSort_Start(gs_sort *s, const float *centers, uint32_t cen
     s->centers = centers;
     s->center_count = center_count;
     s->selection = selection;
+    s->spans = NULL;
+    s->span_count = 0;
     s->count = count;
     s->row[0] = m20;
     s->row[1] = m21;
@@ -480,6 +593,8 @@ GS_EXPORT int GsplatWebSort_StartHybrid(gs_sort *s, const float *centers, uint32
     s->centers = centers;
     s->center_count = center_count;
     s->selection = selection;
+    s->spans = NULL;
+    s->span_count = 0;
     s->count = count;
     s->row[0] = m20;
     s->row[1] = m21;
@@ -537,6 +652,14 @@ GS_EXPORT int GsplatWebSort_Seed(gs_sort *s, const uint32_t *selection, uint32_t
 }
 #else
 // Non-threaded Unity builds link without forcing pthreads through plugin flags.
+GS_EXPORT uint32_t GsplatWebStreamSort_ContextBytes(void) { return 0; }
+GS_EXPORT uint32_t GsplatWebStreamSort_SpanBytes(void) { return 0; }
+GS_EXPORT int GsplatWebStreamSort_TryDestroy(void *s) { return s == NULL; }
+GS_EXPORT void GsplatWebStreamSort_Cancel(void *s) { (void)s; }
+GS_EXPORT int GsplatWebStreamSort_TryStart(void *s, const void *spans, uint32_t n, uint32_t count,
+    float a, float b, float c, float d) {
+    (void)s; (void)spans; (void)n; (void)count; (void)a; (void)b; (void)c; (void)d; return -1;
+}
 GS_EXPORT int GsplatWebSort_Initialize(int requested) { (void)requested; return 0; }
 GS_EXPORT void *GsplatWebSort_Create(uint32_t capacity) { (void)capacity; return NULL; }
 GS_EXPORT void GsplatWebSort_CancelAndWait(void *s) { (void)s; }
@@ -558,3 +681,4 @@ GS_EXPORT uint32_t GsplatWebSort_NearStart(void *s) { (void)s; return 0; }
 GS_EXPORT int GsplatWebSort_Seed(void *s, const uint32_t *ids, uint32_t count) { (void)s; (void)ids; (void)count; return 0; }
 #endif
 GS_EXPORT int GsplatWebSort_ApiVersion(void) { return GS_NATIVE_API_VERSION; }
+GS_EXPORT int GsplatWebStreamSort_ApiVersion(void) { return 1; }

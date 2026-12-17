@@ -110,26 +110,29 @@ namespace Gsplat
             }
         }
 
+        // Ordinary and streamed CPU order share the same actual precreated workers and FIFO.
+        // Initialization success is not inferred from the Unity setting or from WebGPU alone.
+        internal static int EnsureWorkers(out string reason)
+        {
+            reason = null;
+            if (s_workers != 0) return s_workers;
+            if (GsplatWebSort_ApiVersion() != k_NativeApiVersion)
+                throw new NotSupportedException("Native sorter ABI mismatch.");
+            s_workers = GsplatWebSort_Initialize(k_RequestedWorkers);
+            if (s_workers == 0)
+                reason = "pthread/shared-memory support or precreated workers are unavailable";
+            else if (GsplatSettings.Instance.ShowDebugLog)
+                Debug.Log($"[GsplatSorter] Native WebGPU CPU sort pool ready: {s_workers} worker(s). GPU sorting remains disabled.");
+            return s_workers;
+        }
+
         internal static GsplatWebNativeSort TryCreate(Vector3[] centers, int outputCapacity, out string reason)
         {
             reason = null;
             if (!Requested || centers.Length == 0) return null;
             try
             {
-                if (s_workers == 0)
-                {
-                    if (GsplatWebSort_ApiVersion() != k_NativeApiVersion)
-                        throw new NotSupportedException("Native sorter ABI mismatch.");
-                    s_workers = GsplatWebSort_Initialize(k_RequestedWorkers);
-                    if (s_workers == 0)
-                    {
-                        reason = "pthread/shared-memory support or precreated workers are unavailable";
-                        return null;
-                    }
-                    if (GsplatSettings.Instance.ShowDebugLog)
-                        Debug.Log($"[GsplatSorter] Native WebGPU CPU sort pool ready: {s_workers} worker(s). GPU sorting remains disabled.");
-                }
-                return new GsplatWebNativeSort(centers, outputCapacity);
+                return EnsureWorkers(out reason) == 0 ? null : new GsplatWebNativeSort(centers, outputCapacity);
             }
             catch (Exception exception) when (exception is DllNotFoundException ||
                 exception is EntryPointNotFoundException || exception is NotSupportedException ||

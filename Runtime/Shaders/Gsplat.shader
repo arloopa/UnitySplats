@@ -25,6 +25,8 @@ Shader "Gsplat/Standard"
             // shader model 3.5 so it remains available to GLES3 and Unity WebGL 2 players.
             #pragma target 4.5 GSPLAT_VERTEX_BUFFERS
             #pragma target 4.5 GSPLAT_ORDER_BUFFER
+            #pragma target 4.5 GSPLAT_STREAMED_BUFFER
+            #pragma multi_compile __ GSPLAT_STREAMED_BUFFER
             #pragma target 3.5 GSPLAT_VERTEX_TEXTURES
             #pragma multi_compile SH_BANDS_0 SH_BANDS_1 SH_BANDS_2 SH_BANDS_3 SH_BANDS_4
             #pragma multi_compile UNCOMPRESSED SPARK
@@ -36,6 +38,9 @@ Shader "Gsplat/Standard"
             int _GsplatTextureWidth;
             #endif
 
+            #ifdef GSPLAT_STREAMED_BUFFER
+            #define GSPLAT_DISABLE_SKINNING
+            #endif
             #include "UnityCG.cginc"
             #include "Gsplat.hlsl"
             #ifdef UNCOMPRESSED
@@ -175,11 +180,15 @@ Shader "Gsplat/Standard"
                     return o;
 
                 #ifndef SH_BANDS_0
-                // calculate the model-space view direction
-                float3 dir = normalize(mul(center.view, (float3x3)center.modelView));
-                float3 sh[SH_COEFFS];
-                InitSH(source.id, sh);
-                color.rgb += EvalSH(sh, dir, _SHDegree);
+                int degree = _SHDegree;
+                if (degree > 0)
+                {
+                    // calculate the model-space view direction
+                    float3 dir = normalize(mul(center.view, (float3x3)center.modelView));
+                    float3 sh[SH_COEFFS];
+                    InitSH(source.id, degree, sh);
+                    color.rgb += EvalSH(sh, dir, degree);
+                }
                 #endif
 
                 ClipCorner(corner, color.w);
@@ -187,7 +196,9 @@ Shader "Gsplat/Standard"
                 o.vertex = center.proj + float4(corner.offset.x, _ProjectionParams.x * corner.offset.y, 0, 0);
                 o.color = color;
                 o.uv = corner.uv;
+                #ifndef GSPLAT_STREAMED_BUFFER
                 o.volumeLighting = GsplatEvaluateVolumeLighting(modelCenter, modelNormal);
+                #endif
                 return o;
             }
 
@@ -204,6 +215,7 @@ Shader "Gsplat/Standard"
 
                 if (alpha < 1.0 / 255.0) discard;
                 float3 color = _GammaToLinear ? GammaToLinearSpace(i.color.rgb) : i.color.rgb;
+                #ifndef GSPLAT_STREAMED_BUFFER
                 if (_GsplatRelightParams.w > 0.5)
                 {
                     // The normal Game-camera map and dimensions travel with the queued draw.
@@ -233,6 +245,7 @@ Shader "Gsplat/Standard"
                 if (_GsplatVolumeEnabled != 0)
                     color = lerp(color, color * i.volumeLighting,
                                  _GsplatVolumeLightingParams.x);
+                #endif
                 return float4(color * alpha * _Brightness, alpha);
             }
             ENDHLSL

@@ -342,6 +342,43 @@ namespace Gsplat.Tests
         }
 
         [Test]
+        public void HeaderCache_ReusesOnlyIdenticalMetadataAndKeepsPaletteResolutionLocal()
+        {
+            var cache = new RawStreamHeaderCache();
+            SogStreamShardHeader Read(string text, string model = null, int file = 0)
+            {
+                var bytes = System.Text.Encoding.UTF8.GetBytes(text);
+                using var payload = new UriStreamSource.Payload(bytes.Length + 10);
+                Assert.That(payload.Append(bytes, bytes.Length), Is.True);
+                return cache.Read(file, model, payload.Bytes, payload.Length);
+            }
+
+            string json = MakeShardJson("3dgs", 4);
+            string withSh = json.Substring(0, json.Length - 1) +
+                ",\"shN\":{\"files\":[\"palette.webp\",\"labels.webp\"],\"codebook\":[" +
+                string.Join(",", new int[256]) + "]}}";
+            var first = Read(withSh);
+            first.ResolvePalette(192, 1);
+            var second = Read(withSh);
+            Assert.That(second.ScaleCodebook, Is.SameAs(first.ScaleCodebook));
+            Assert.That(second.ShDegree, Is.EqualTo(-1));
+            Assert.That(second.PaletteCount, Is.Zero);
+            second.ResolvePalette(512, 2);
+            Assert.That(first.ShDegree, Is.EqualTo(1));
+            Assert.That(first.PaletteCount, Is.EqualTo(64));
+
+            Assert.That(Read(json).Count, Is.EqualTo(4));
+            Assert.That(Read(MakeShardJson("3dgs", 7)).Count, Is.EqualTo(7));
+            Assert.That(Read(json, "antialiased").Antialiased, Is.True);
+            Assert.Throws<FormatException>(() => Read("!" + json.Substring(1)));
+            var original = Read(json);
+            for (int i = 1; i <= 4; ++i) Read(json, file: i);
+            Assert.That(Read(json).ScaleCodebook, Is.Not.SameAs(original.ScaleCodebook));
+            string large = json.PadRight(RawStreamHeaderCache.MaxEntryBytes + 1);
+            Assert.That(Read(large).ScaleCodebook, Is.Not.SameAs(Read(large).ScaleCodebook));
+        }
+
+        [Test]
         public void Codebook_ParsePreservesExponentAndIndexedErrors()
         {
             string json = MakeShardJson("3dgs", 4);

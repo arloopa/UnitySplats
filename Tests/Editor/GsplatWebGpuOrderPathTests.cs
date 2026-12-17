@@ -20,6 +20,56 @@ namespace Gsplat.Tests
             Assert.IsFalse(GsplatUtils.UsesOrderBuffer(GraphicsDeviceType.Vulkan, 8));
         }
 
+        [TestCase(ShaderCompilerPlatform.D3D, false)]
+        [TestCase(ShaderCompilerPlatform.Vulkan, false)]
+        [TestCase(ShaderCompilerPlatform.WebGPU, false)]
+        [TestCase(ShaderCompilerPlatform.Metal, false)]
+        [TestCase(ShaderCompilerPlatform.OpenGLCore, true)]
+        [TestCase(ShaderCompilerPlatform.GLES3x, true)]
+        public void StreamedVariantsKeepOnlySupportedPackedProfiles(ShaderCompilerPlatform platform, bool stripped)
+        {
+            const string shader = "Gsplat/Standard";
+            Assert.That(GsplatShaderVariantStripper.ShouldStripStreamed(shader, platform, true, sh4: false, true, true),
+                Is.EqualTo(stripped), "All reachable SH0 through SH3 variants must survive on supported APIs.");
+            Assert.That(GsplatShaderVariantStripper.ShouldStripStreamed(shader, platform, true, sh4: true, true, true), Is.True);
+            Assert.That(GsplatShaderVariantStripper.ShouldStripStreamed(shader, platform, false, false, true, true), Is.True);
+            Assert.That(GsplatShaderVariantStripper.ShouldStripStreamed(shader, platform, true, false, false, true), Is.True);
+            Assert.That(GsplatShaderVariantStripper.ShouldStripStreamed(shader, platform, true, false, true, false), Is.True);
+        }
+
+        [Test]
+        public void NativeAdmissionChecksCapabilitiesOnAnExplicitlySupportedApi()
+        {
+            string Check(bool compute = true, int level = 45, bool instancing = true, int bindings = 6, long perBuffer = 4096,
+                bool fence = true, bool asyncCompute = true, bool readback = false) =>
+                GsplatStreamRendererImpl.NativeBackendUnsupportedReason(GraphicsDeviceType.Metal, 3, true,
+                    compute, level, instancing, bindings, perBuffer, fence, asyncCompute, readback);
+
+            Assert.That(Check(), Is.Null);
+            Assert.That(Check(fence: false, asyncCompute: false, readback: true), Is.Null);
+            Assert.That(Check(compute: false), Does.Contain("compute shaders"));
+            Assert.That(Check(level: 35), Does.Contain("shader model 4.5"));
+            Assert.That(Check(instancing: false), Does.Contain("instancing"));
+            Assert.That(Check(bindings: 5), Does.Contain("needs 6"));
+            Assert.That(Check(perBuffer: 0), Does.Contain("allocation limit"));
+            Assert.That(Check(asyncCompute: false), Does.Contain("retirement"));
+            Assert.That(Check(fence: false), Does.Contain("retirement"));
+        }
+
+        [TestCase(GraphicsDeviceType.Direct3D11, true)]
+        [TestCase(GraphicsDeviceType.Direct3D12, true)]
+        [TestCase(GraphicsDeviceType.Vulkan, true)]
+        [TestCase(GraphicsDeviceType.Metal, true)]
+        [TestCase(GraphicsDeviceType.OpenGLES3, false)]
+        [TestCase(GraphicsDeviceType.OpenGLCore, false)]
+        [TestCase(GraphicsDeviceType.WebGPU, false)]
+        public void NativeAdmissionDoesNotPromoteUnadaptedApis(GraphicsDeviceType device, bool allowed)
+        {
+            string reason = GsplatStreamRendererImpl.NativeBackendUnsupportedReason(device, 3, true,
+                true, 45, true, 6, 4096, true, true, true);
+            Assert.That(reason == null, Is.EqualTo(allowed));
+        }
+
         [Test]
         public void OrderBufferVariantsAreKeptOnlyForWebGpuTexturePath()
         {
