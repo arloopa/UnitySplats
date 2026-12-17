@@ -13,10 +13,21 @@ namespace Gsplat.Formats
     /// </summary>
     internal static class MiniJson
     {
-        public static object Deserialize(string json)
+        public static object Deserialize(string json) => Deserialize(json, null, 0);
+
+        internal static object DeserializeBounded(string json, int maxDepth, int maxValues)
+        {
+            if (maxDepth <= 0)
+                throw new ArgumentOutOfRangeException(nameof(maxDepth));
+            if (maxValues <= 0)
+                throw new ArgumentOutOfRangeException(nameof(maxValues));
+            return Deserialize(json, maxDepth, maxValues);
+        }
+
+        static object Deserialize(string json, int? maxDepth, int maxValues)
         {
             if (json == null) throw new ArgumentNullException(nameof(json));
-            var parser = new Parser(json);
+            var parser = new Parser(json, maxDepth, maxValues);
             object result = parser.ParseValue();
             parser.SkipWhitespace();
             if (!parser.End)
@@ -27,9 +38,17 @@ namespace Gsplat.Formats
         sealed class Parser
         {
             readonly string m_json;
+            readonly int? m_maxDepth;
+            int m_remainingValues;
             int m_index;
 
-            public Parser(string json) => m_json = json;
+            public Parser(string json, int? maxDepth, int maxValues)
+            {
+                m_json = json;
+                m_maxDepth = maxDepth;
+                m_remainingValues = maxValues;
+            }
+
             public int Position => m_index;
             public bool End => m_index >= m_json.Length;
 
@@ -38,14 +57,22 @@ namespace Gsplat.Formats
                 while (!End && char.IsWhiteSpace(m_json[m_index])) m_index++;
             }
 
-            public object ParseValue()
+            public object ParseValue(int depth = 0)
             {
+                if (m_maxDepth.HasValue)
+                {
+                    if (depth >= m_maxDepth.Value)
+                        throw Error("JSON nesting limit exceeded");
+                    if (--m_remainingValues < 0)
+                        throw Error("JSON value count limit exceeded");
+                }
+
                 SkipWhitespace();
                 if (End) throw Error("Unexpected end of JSON");
                 return m_json[m_index] switch
                 {
-                    '{' => ParseObject(),
-                    '[' => ParseArray(),
+                    '{' => ParseObject(depth),
+                    '[' => ParseArray(depth),
                     '"' => ParseString(),
                     't' => ParseLiteral("true", true),
                     'f' => ParseLiteral("false", false),
@@ -54,7 +81,7 @@ namespace Gsplat.Formats
                 };
             }
 
-            Dictionary<string, object> ParseObject()
+            Dictionary<string, object> ParseObject(int depth)
             {
                 Expect('{');
                 var result = new Dictionary<string, object>(StringComparer.Ordinal);
@@ -68,14 +95,16 @@ namespace Gsplat.Formats
                     string key = ParseString();
                     SkipWhitespace();
                     Expect(':');
-                    result[key] = ParseValue();
+                    if (m_maxDepth.HasValue && result.ContainsKey(key))
+                        throw Error("Duplicate JSON object key");
+                    result[key] = ParseValue(depth + 1);
                     SkipWhitespace();
                     if (TryConsume('}')) return result;
                     Expect(',');
                 }
             }
 
-            List<object> ParseArray()
+            List<object> ParseArray(int depth)
             {
                 Expect('[');
                 var result = new List<object>();
@@ -84,7 +113,7 @@ namespace Gsplat.Formats
 
                 while (true)
                 {
-                    result.Add(ParseValue());
+                    result.Add(ParseValue(depth + 1));
                     SkipWhitespace();
                     if (TryConsume(']')) return result;
                     Expect(',');
@@ -162,14 +191,14 @@ namespace Gsplat.Formats
                 }
 
                 if (start == m_index) throw Error("Expected a JSON value");
-                string token = m_json.Substring(start, m_index - start);
+                var token = m_json.AsSpan(start, m_index - start);
                 if (!floating && long.TryParse(token, NumberStyles.Integer, CultureInfo.InvariantCulture,
                         out long integer))
                     return integer;
                 if (double.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture,
                         out double number))
                     return number;
-                throw Error($"Invalid number '{token}'");
+                throw Error($"Invalid number '{token.ToString()}'");
             }
 
             void Expect(char expected)
@@ -225,17 +254,21 @@ namespace Gsplat.Formats
             return (int)number;
         }
 
-        public static float Float(object value, string name)
+        /// <summary>Converts a parsed JSON integer or double to a finite float.
+        /// A nonnegative index identifies an array element in FormatException diagnostics.</summary>
+        public static float Float(object value, string name, int index = -1)
         {
+            // Codebooks have hundreds of entries. Format their diagnostic paths only on failure.
+            static string Path(string field, int item) => item < 0 ? field : $"{field}[{item}]";
             double number = value switch
             {
                 long i => i,
                 double d => d,
-                _ => throw new FormatException($"JSON member '{name}' must be numeric."),
+                _ => throw new FormatException($"JSON member '{Path(name, index)}' must be numeric."),
             };
             if (double.IsNaN(number) || double.IsInfinity(number) ||
                 number < -float.MaxValue || number > float.MaxValue)
-                throw new FormatException($"JSON member '{name}' is not a finite float.");
+                throw new FormatException($"JSON member '{Path(name, index)}' is not a finite float.");
             return (float)number;
         }
 

@@ -18,6 +18,8 @@ Parts of the Gaussian-splat renderer architecture, PLY, SOG, GLB, LOD behavior, 
 - License: MIT
 - Copyright: Copyright (c) 2011-2026 PlayCanvas Ltd.
 
+The streamed LOD selector separately derives from the PlayCanvas Engine v2.24.3 budget-balancer and octree-instance code. See the notices and upstream source paths in Runtime/Streaming/PlayCanvas/PlayCanvasLodSelector.cs.
+
 ## UnityGaussianSplatting
 
 Parts of the original Unity renderer lineage, including rendering-pipeline integration and cutout-related work, are derived from or informed by UnityGaussianSplatting.
